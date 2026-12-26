@@ -1,5 +1,7 @@
 # opencode-reviewer
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 An [OpenCode](https://opencode.ai) plugin that adds a blocking `review` tool: it reviews the work done in a session with a model of your choice on **any OpenAI-compatible inference server** — vLLM, llama.cpp server, Ollama's OpenAI endpoint, LM Studio, or your own.
 
 ## Why it exists
@@ -125,9 +127,19 @@ The pure logic (model matching, effort resolution, digest helpers, busy-guard pr
 
 ```
 opencode-reviewer/
+├── LICENSE         # MITNC-1.1 license text (MIT + No Capture)
 ├── index.ts          # plugin entry: ctx/session wiring, review tool
 ├── logic.ts          # pure, testable logic (no @opencode/plugin imports)
 ├── commands/
 │   └── review.md     # /review slash command
 └── tests/            # node --test suites
 ```
+
+## License
+
+This project is licensed under the **MIT + No Capture License (MITNC-1.1)** —
+see [LICENSE](LICENSE). MITNC-1.1 is a **source-available** license, not the
+standard MIT license and not OSI-approved open source: it grants MIT-style
+rights to use, copy, modify, merge, publish, distribute, sublicense, and sell,
+while reserving all text-and-data-mining rights against certain AI labs.
+Upstream: [the-shop/mitnc](https://github.com/the-shop/mitnc).

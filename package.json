@@ -2,6 +2,7 @@
   "name": "opencode-reviewer",
   "version": "1.0.0",
   "description": "OpenCode plugin: blocking code review of session work with a chosen model on any OpenAI-compatible inference server.",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "repository": {
     "type": "git",

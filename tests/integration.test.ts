@@ -21,8 +21,10 @@ import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { once } from "node:events"
 import plugin from "../index.ts"
+import { Service as OpenCodeService } from "@opencode/client/service"
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+const never = () => new Promise<never>(() => {})
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs
@@ -113,6 +115,8 @@ function makeEventBus() {
   }
 }
 
+type MaybePromise<T> = T | Promise<T>
+
 interface HarnessOptions {
   pluginOptions?: Record<string, unknown>
   serverModels?: unknown[]
@@ -121,14 +125,17 @@ interface HarnessOptions {
   agentIDs?: string[]
   /** Host without an agent domain: the early availability check must be skipped. */
   noAgentDomain?: boolean
+  /** Enable the real digest-client initialization path with mocked discovery. */
+  digestDiscovery?: boolean
   callerMessages?: any[]
   reviewerMessages?: any[]
-  getInfo?: (sessionID: string) => Record<string, any> | undefined
-  listImpl?: (arg: { parentID?: string; limit?: number }) => { data: any[] }
+  modelListImpl?: () => MaybePromise<any>
+  getInfo?: (sessionID: string) => MaybePromise<Record<string, any> | undefined>
+  listImpl?: (arg: { parentID?: string; limit?: number; cursor?: string }) => MaybePromise<any>
   createImpl?: (params: any, callIndex: number) => Promise<any>
   promptImpl?: (arg: any) => Promise<void>
   waitImpl?: (arg: any) => Promise<void>
-  contextImpl?: (sessionID: string) => any[]
+  contextImpl?: (sessionID: string) => MaybePromise<any[]>
 }
 
 async function makeHarness(opts: HarnessOptions = {}) {
@@ -165,6 +172,8 @@ async function makeHarness(opts: HarnessOptions = {}) {
 
   const ctx: any = {
     options: { baseURL: server.baseURL, ...(opts.pluginOptions ?? {}) },
+    app: opts.digestDiscovery ? { version: "test" } : undefined,
+    location: opts.digestDiscovery ? { directory: "/project" } : undefined,
     agent: opts.noAgentDomain ? undefined : { list: async () => ({ data: agentIDs.map((id) => ({ id })) }) },
     event: { subscribe: bus.subscribe },
     session: {
@@ -174,13 +183,13 @@ async function makeHarness(opts: HarnessOptions = {}) {
       },
       list: async (arg: any) => {
         state.log.push(`list:${arg?.parentID ?? "?"}`)
-        if (opts.listImpl) return opts.listImpl(arg)
+        if (opts.listImpl) return await opts.listImpl(arg)
         return { data: [] }
       },
       get: async (arg: any) => {
         const id = arg?.sessionID
         if (opts.getInfo) {
-          const info = opts.getInfo(id)
+          const info = await opts.getInfo(id)
           if (info !== undefined) return info
         }
         if (id === callerSessionID) return { id, agent: "build", title: "caller session" }
@@ -207,7 +216,7 @@ async function makeHarness(opts: HarnessOptions = {}) {
       },
       context: async (arg: any) => {
         const id = arg?.sessionID
-        if (opts.contextImpl) return opts.contextImpl(id)
+        if (opts.contextImpl) return await opts.contextImpl(id)
         return createdIds.has(id) ? reviewerMessages : callerMessages
       },
       interrupt: async (arg: any) => {
@@ -215,7 +224,12 @@ async function makeHarness(opts: HarnessOptions = {}) {
         state.log.push(`interrupt:${arg?.sessionID}`)
       },
     },
-    model: { list: async () => catalog },
+    model: {
+      list: async () => {
+        state.log.push("model:list")
+        return opts.modelListImpl ? opts.modelListImpl() : catalog
+      },
+    },
     tool: {
       transform: async (cb: (editor: any) => void) => {
         cb({
@@ -232,8 +246,8 @@ async function makeHarness(opts: HarnessOptions = {}) {
         return { dispose: async () => {} }
       },
     },
-    // Deliberately no app.version / location.directory: createDigestSessionApi
-    // stays offline (no @opencode/client import) in tests.
+    // Unless digestDiscovery is requested, omit app.version/location.directory:
+    // createDigestSessionApi then stays offline in the ordinary tests.
   }
 
   let cleanup: (() => Promise<void> | void) | undefined
@@ -342,6 +356,92 @@ test("the overall deadline aborts a review that never reaches a terminal state",
   assert.deepEqual(h.state.interrupts, ["rev-1"])
 })
 
+test("the deadline interrupts a hung catalog RPC", async (t) => {
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 60 },
+    modelListImpl: never,
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /timed out/)
+  assert.equal(h.state.creates.length, 0)
+})
+
+test("the deadline interrupts hung digest discovery initialization", async (t) => {
+  const originalDiscover = OpenCodeService.discover
+  OpenCodeService.discover = () => never()
+  t.after(() => {
+    OpenCodeService.discover = originalDiscover
+  })
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 60 },
+    digestDiscovery: true,
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /timed out/)
+  assert.equal(h.state.creates.length, 0)
+})
+
+test("the deadline interrupts a hung busy-session list RPC", async (t) => {
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 60 },
+    listImpl: (arg) => (arg.parentID === undefined ? never() : { data: [] }),
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /timed out/)
+  assert.equal(h.state.creates.length, 0)
+})
+
+test("the deadline interrupts a hung busy-check get RPC", async (t) => {
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 60 },
+    listImpl: (arg) =>
+      arg.parentID === undefined ? { data: [{ id: "sess-unregistered", agent: "build" }] } : { data: [] },
+    getInfo: (id) => (id === "sess-unregistered" ? never() : undefined),
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /timed out/)
+  assert.equal(h.state.creates.length, 0)
+})
+
+test("the deadline interrupts a hung reviewer get RPC", async (t) => {
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 60 },
+    getInfo: (id) => (id === "rev-1" ? never() : undefined),
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /timed out/)
+  assert.deepEqual(h.state.interrupts, ["rev-1"])
+})
+
+test("the deadline interrupts a hung final findings read", async (t) => {
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 60 },
+    getInfo: (id) => (id === "rev-1" ? { id, outcome: "succeeded" } : undefined),
+    contextImpl: (id) => (id === "rev-1" ? never() : [{ type: "user", text: "implement the feature" }]),
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /timed out/)
+  assert.deepEqual(h.state.interrupts, ["rev-1"])
+})
+
 test("an already-aborted caller signal stops the review before any work", async (t) => {
   const h = await makeHarness()
   t.after(async () => {
@@ -353,6 +453,23 @@ test("an already-aborted caller signal stops the review before any work", async 
   assert.match(res.content, /aborted before starting/i)
   assert.equal(h.state.creates.length, 0)
   assert.equal(h.state.prompts.length, 0)
+})
+
+test("caller abort interrupts a hung catalog RPC without reporting a timeout", async (t) => {
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 5000 },
+    modelListImpl: never,
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const controller = new AbortController()
+  const run = h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID, controller.signal))
+  await waitFor(() => h.state.log.includes("model:list"))
+  controller.abort()
+  const res = await run
+  assert.match(res.content, /aborted/i)
+  assert.doesNotMatch(res.content, /timed out/i)
 })
 
 test("a caller abort mid-review interrupts the reviewer session", async (t) => {
@@ -438,9 +555,68 @@ test("a non-reviewer session becoming busy mid-review aborts the review (gate en
   assert.deepEqual(h.state.interrupts, ["rev-1"])
 })
 
+test("an unregistered busy session on a later list page aborts an active review", async (t) => {
+  let interfering = false
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 5000, reviewPollIntervalMs: 5, waitForIdleMs: 100, pollIntervalMs: 5 },
+    promptImpl: async () => {
+      interfering = true
+    },
+    listImpl: (arg) => {
+      if (arg.parentID !== undefined) return { data: [] }
+      if (!arg.cursor) return { data: [], cursor: { next: "page-2" } }
+      return {
+        data: interfering
+          ? [{ id: "sess-unregistered", agent: "build", time: { busy: Date.now() } }]
+          : [],
+        cursor: { next: null },
+      }
+    },
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  // No event is emitted: the session-list scan must find the busy session.
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /started work while the review was running/)
+  assert.match(res.content, /sess-unregistered/)
+  assert.deepEqual(h.state.interrupts, ["rev-1"])
+})
+
+test("the all-session scan preserves caller and reviewer exclusions", async (t) => {
+  const h = await makeHarness({
+    pluginOptions: { timeoutMs: 1000, reviewPollIntervalMs: 5, waitForIdleMs: 100 },
+    getInfo: (id) => (id === "rev-1" ? { id, outcome: "succeeded" } : undefined),
+    listImpl: (arg) => {
+      if (arg.parentID !== undefined) return { data: [] }
+      return {
+        data: [
+          { id: "sess-caller", agent: "build", time: { busy: Date.now() } },
+          { id: "rev-1", agent: "reviewer", time: { busy: Date.now() } },
+          { id: "old-reviewer", agent: "reviewer", time: { busy: Date.now() } },
+        ],
+      }
+    },
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /FINDINGS-OK/)
+  assert.doesNotMatch(res.content, /started work while/)
+})
+
 test("no interference abort when the busy gate is disabled (multi-model server)", async (t) => {
+  let allSessionLists = 0
   const h = await makeHarness({
     pluginOptions: { timeoutMs: 300, reviewPollIntervalMs: 5, waitForIdleMs: 0 },
+    listImpl: (arg) => {
+      if (arg.parentID === undefined) {
+        allSessionLists++
+        return { data: [{ id: "sess-unregistered", agent: "build", time: { busy: Date.now() } }] }
+      }
+      return { data: [] }
+    },
   })
   t.after(async () => {
     await h.cleanup()
@@ -452,6 +628,7 @@ test("no interference abort when the busy gate is disabled (multi-model server)"
   // The review runs to the deadline instead of aborting on interference.
   assert.match(res.content, /timed out/)
   assert.doesNotMatch(res.content, /started work while/)
+  assert.equal(allSessionLists, 0, "disabled gate must not poll all sessions")
 })
 
 // ---------------------------------------------------------------------------

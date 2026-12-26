@@ -38,9 +38,10 @@ import {
 // single-GPU servers) thrash under concurrent cross-model requests. Blocking
 // the calling session is NOT enough to serialize: other OpenCode sessions can
 // issue requests while the reviewer model is loaded. The plugin therefore
-// keeps a live busy-session registry (fed by the event stream) and the review
-// tool waits it out — up to ~2 minutes — before starting, so the model switch
-// (main model -> reviewer model -> main model) is safe across ALL sessions.
+// keeps a live busy-session registry (fed by the event stream) plus paginated
+// session listings, and the review tool waits them out — up to ~2 minutes —
+// before starting, so the model switch (main model -> reviewer model -> main
+// model) is safe across ALL sessions.
 // Set waitForIdleMs <= 0 to skip the gate on servers that serve multiple
 // models concurrently.
 //
@@ -49,15 +50,17 @@ import {
 //     review calls queue behind the in-flight one instead of overlapping, so
 //     two reviews never load the reviewer model at the same time.
 //   - The pre-review gate is a point-in-time check (check-then-act): while a
-//     review is ACTIVE, each status poll also scans the busy registry for a
-//     NON-reviewer session that became busy mid-review. With the gate enabled
-//     that is interference — its request could unload the reviewer model — so
+//     review is ACTIVE, each status poll also scans all listed sessions (with
+//     registry fallback) for a NON-reviewer session that became busy mid-review.
+//     With the gate enabled that is interference — its request could unload the
+//     reviewer model — so
 //     the review fails closed and aborts. The plugin API cannot gate or delay
 //     OTHER sessions' requests, so ordinary work started after the gate passed
 //     can only be detected, not prevented.
 //   - One overall deadline (timeoutMs) bounds the ENTIRE review through a
-//     single AbortController: model fetch, digest, busy gate, session create,
-//     prompt, wait loop, findings read, and a bounded cleanup.
+//     single AbortController: model fetch, catalog/digest initialization, busy
+//     gate, session create, prompt, wait loop, findings read, and a bounded
+//     cleanup.
 //
 // API verified against @opencode/plugin 2.6.x (promise API):
 //   - session.create accepts agent/model/permissions/location directly
@@ -118,6 +121,25 @@ async function withCleanupBound<T>(promise: Promise<T>, ms: number): Promise<T> 
   } finally {
     if (timer) clearTimeout(timer)
   }
+}
+
+// Sleep used inside a review must not leave its timer behind when the overall
+// deadline wins. The abort listener and timer are both removed on either path.
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new Error("aborted"))
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const onAbort = () => {
+      if (timer) clearTimeout(timer)
+      signal.removeEventListener("abort", onAbort)
+      reject(new Error("aborted"))
+    }
+    timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
 async function fetchCatalog(ctx: any, providerID?: string): Promise<CatalogModel[]> {
@@ -256,13 +278,13 @@ export default Plugin.define({
     )
 
     // One review execution. Bounded end-to-end by the overall deadline: a
-    // single AbortController + timer covers model fetch, digest, busy gate,
-    // session create, prompt, wait loop, and findings read; the caller's
-    // signal is forwarded into the internal controller, so either aborting
-    // aborts the review. The session APIs (create/prompt/wait/get/context/
-    // interrupt) do not accept an AbortSignal — the long-running stages
-    // (digest, create, prompt, wait) are therefore raced against abortPromise,
-    // and the short ones enforce the deadline via post-stage signal checks.
+    // single AbortController + timer covers model fetch, catalog/digest
+    // initialization, busy gate, session create, prompt, wait loop, and
+    // findings read; the caller's signal is forwarded into the internal
+    // controller, so either aborting aborts the review. The session APIs
+    // (create/prompt/wait/get/context/list) do not accept an AbortSignal —
+    // every review-path RPC is therefore raced against abortPromise. Cleanup
+    // (interrupt) is the deliberate exception described below.
     // Cleanup (interrupt) is deliberately NOT gated by the deadline: it is the
     // recovery path that must run when the deadline fired — but it is bounded
     // (withCleanupBound) so a hung cleanup RPC cannot hang the review forever.
@@ -300,6 +322,8 @@ export default Plugin.define({
       // Mark rejections as handled even when the promise is not being raced
       // during a stage; the races still observe them.
       abortPromise.catch(() => {})
+      const raceWithAbort = <T>(promise: Promise<T> | T): Promise<T> =>
+        Promise.race([Promise.resolve(promise), abortPromise])
 
       // Set when interference detection fails the review closed.
       let interferenceDetail: string | undefined
@@ -308,14 +332,14 @@ export default Plugin.define({
       try {
         if (signal.aborted) return { content: "Review aborted before starting." }
 
-        await context.progress({ status: `resolving model "${modelName}" on the server` })
+        await raceWithAbort(context.progress({ status: `resolving model "${modelName}" on the server` }))
 
         // 1. Resolve the model against the live server list + OpenCode catalog.
         //    fetchModels accepts the combined signal: the deadline cancels the
         //    HTTP request itself.
         let serverModels: ServerModel[]
         try {
-          serverModels = await fetchModels(baseURL, signal, options.apiKey)
+          serverModels = await raceWithAbort(fetchModels(baseURL, signal, options.apiKey))
         } catch (err) {
           if (signal.aborted) throw new Error("aborted") // deadline/caller abort, not a server failure
           return {
@@ -328,7 +352,7 @@ export default Plugin.define({
         if (serverModels.length === 0) {
           return { content: `The server at ${baseURL} returned no models.` }
         }
-        const catalog = await fetchCatalog(ctx, providerID)
+        const catalog = await raceWithAbort(fetchCatalog(ctx, providerID))
         if (signal.aborted) throw new Error("aborted")
         const candidates = buildCandidates(serverModels, catalog)
         const matches = matchCandidates(candidates, modelName)
@@ -414,9 +438,9 @@ export default Plugin.define({
             effortNote = ` — "${DEFAULT_REVIEW_EFFORT}" not supported by this model, closest used`
           }
         }
-        await context.progress({
+        await raceWithAbort(context.progress({
           status: `reviewing with ${match.server.id} as ${match.catalogId} (effort: ${effort}${effortNote})`,
-        })
+        }))
 
         // 3. Build a work digest from the caller session (and its subagent
         // children) so the reviewer reviews THIS SESSION'S WORK. An empty
@@ -427,11 +451,10 @@ export default Plugin.define({
         // cannot outlive the overall timeout. The stray calls cannot be
         // cancelled — the review aborts, they may still settle in the
         // background.
-        const digestSessionApi = await createDigestSessionApi(ctx)
-        const digest = await Promise.race([
+        const digestSessionApi = await raceWithAbort(createDigestSessionApi(ctx))
+        const digest = await raceWithAbort(
           buildWorkDigest(digestSessionApi, context.sessionID, reviewerAgent),
-          abortPromise,
-        ])
+        )
         if (signal.aborted) throw new Error("aborted")
         const hasShellWarnings = (digest.sessions ?? []).some((session) => (session.shellWarnings ?? 0) > 0)
         if (digest.requests.length === 0 && digest.tasks.length === 0 && digest.files.length === 0 && !hasShellWarnings) {
@@ -455,56 +478,130 @@ export default Plugin.define({
         // (it is busy by definition — it is running this tool); review
         // children are not work. waitForIdleMs <= 0 disables this gate
         // entirely, for servers that serve multiple models concurrently.
-        const collectBusy = async (): Promise<string[]> => {
-          const busy = new Set<string>()
-          try {
-            const page = (await ctx.session.list({ parentID: context.sessionID, limit: 50 })) as any
-            for (const child of page?.data ?? []) {
-              if (!child?.id || child.id === context.sessionID) continue
-              if (isReviewChild(child, reviewerAgent)) continue
-              if (busySessions.has(child.id) || isBusyInfo(child)) busy.add(child.id)
-            }
-          } catch {
-            // best-effort
+        // List ALL sessions, not just the event-fed registry or the caller's
+        // children. List summaries carry busy timestamps in OpenCode, so most
+        // polls need only the list RPC(s); get() is reserved for registry
+        // entries absent from the listing and summaries without usable time
+        // metadata. Pagination keeps coverage reliable without an unbounded
+        // per-session RPC storm.
+        const listAllSessions = async (): Promise<any[]> => {
+          const sessions: any[] = []
+          const seenCursors = new Set<string>()
+          let cursor: string | undefined
+          while (true) {
+            if (signal.aborted) throw new Error("aborted")
+            const page = (await raceWithAbort(
+              ctx.session.list(cursor === undefined ? { limit: 50 } : { cursor, limit: 50 }),
+            )) as any
+            const data = Array.isArray(page) ? page : page?.data ?? []
+            if (Array.isArray(data)) sessions.push(...data)
+            const next = page?.cursor?.next
+            if (typeof next !== "string" || !next || seenCursors.has(next)) break
+            seenCursors.add(next)
+            cursor = next
           }
-          for (const id of [...busySessions]) {
-            if (id === context.sessionID) continue
-            // Verify liveness: a missed terminal event would block forever.
+          return sessions
+        }
+        const scanBusySessions = async (): Promise<string[]> => {
+          const busy = new Set<string>()
+          const listed = new Set<string>()
+          const verify = new Set<string>()
+          let sessions: any[] = []
+          try {
+            sessions = await raceWithAbort(listAllSessions())
+          } catch {
+            // Preserve the old best-effort fallback to the event registry when
+            // listing fails, but never swallow the review's abort/deadline.
+            if (signal.aborted) throw new Error("aborted")
+          }
+          for (const info of sessions) {
+            const id = typeof info?.id === "string" ? info.id : info?.sessionID
+            if (typeof id !== "string" || !id) continue
+            listed.add(id)
+            if (id === context.sessionID || id === sessionID || reviewSessions.has(id) || isReviewChild(info, reviewerAgent)) {
+              busySessions.delete(id)
+              continue
+            }
+            if (!info?.time || typeof info.time !== "object") {
+              // Older hosts may omit time from list summaries. Verify those
+              // entries rather than assuming they are idle.
+              verify.add(id)
+              continue
+            }
+            if (info.time.busy === undefined && busySessions.has(id)) {
+              verify.add(id)
+              continue
+            }
+            if (isBusyInfo(info)) {
+              busy.add(id)
+              busySessions.add(id)
+            } else {
+              busySessions.delete(id)
+            }
+          }
+          for (const id of new Set([...busySessions, ...verify])) {
+            if (id === context.sessionID || id === sessionID || reviewSessions.has(id)) {
+              busySessions.delete(id)
+              continue
+            }
+            if (listed.has(id) && !verify.has(id)) continue
             try {
-              const info = (await ctx.session.get({ sessionID: id })) as Record<string, any>
-              if (isBusyInfo(info)) busy.add(id)
-              else busySessions.delete(id)
+              const info = (await raceWithAbort(ctx.session.get({ sessionID: id }))) as Record<string, any>
+              if (id === sessionID || reviewSessions.has(id) || isReviewChild(info, reviewerAgent)) {
+                busySessions.delete(id)
+                continue
+              }
+              if (isBusyInfo(info)) {
+                busy.add(id)
+                busySessions.add(id)
+              } else {
+                busySessions.delete(id) // stale registry entry
+              }
             } catch {
-              busySessions.delete(id) // session gone
+              if (signal.aborted) throw new Error("aborted")
+              busySessions.delete(id) // session gone or unavailable
             }
           }
           return [...busy]
         }
+        const collectBusy = scanBusySessions
         // Gate disabled when waitForIdleMs <= 0 (multi-model servers): skip
-        // the busy check entirely so the review proceeds regardless.
-        let busy = waitForIdleMs > 0 ? await collectBusy() : []
-        if (busy.length > 0) {
-          await context.progress({
-            status: `server busy (${busy.length} session(s) in flight: ${busy.join(", ")}); ` +
-              `waiting up to ${Math.round(waitForIdleMs / 1000)}s`,
-          })
-          const idleDeadline = Date.now() + waitForIdleMs
-          while (busy.length > 0 && Date.now() < idleDeadline && !signal.aborted) {
-            await sleep(pollIntervalMs)
+        // both the pre-review scan and the active interference scan.
+        let busy: string[] = []
+        try {
+          if (waitForIdleMs > 0) {
             busy = await collectBusy()
+            if (busy.length > 0) {
+              await raceWithAbort(context.progress({
+                status: `server busy (${busy.length} session(s) in flight: ${busy.join(", ")}); ` +
+                  `waiting up to ${Math.round(waitForIdleMs / 1000)}s`,
+              }))
+              const idleDeadline = Date.now() + waitForIdleMs
+              while (busy.length > 0 && Date.now() < idleDeadline && !signal.aborted) {
+                await raceWithAbort(sleepWithAbort(pollIntervalMs, signal))
+                busy = await collectBusy()
+              }
+            }
           }
+        } catch (err) {
           if (signal.aborted) {
             return timedOut
               ? { content: "Review timed out while waiting for the server to become idle." }
               : { content: "Review aborted while waiting for the server to become idle." }
           }
-          if (busy.length > 0) {
-            return {
-              content: `The server is busy: session(s) ${busy.join(", ")} still have requests in ` +
-                `flight. On servers that swap the loaded model per request, loading the reviewer now ` +
-                `would unload them. Waited ${Math.round(waitForIdleMs / 1000)}s — retry the review ` +
-                `when idle.`,
-            }
+          throw err
+        }
+        if (signal.aborted) {
+          return timedOut
+            ? { content: "Review timed out while waiting for the server to become idle." }
+            : { content: "Review aborted while waiting for the server to become idle." }
+        }
+        if (busy.length > 0) {
+          return {
+            content: `The server is busy: session(s) ${busy.join(", ")} still have requests in ` +
+              `flight. On servers that swap the loaded model per request, loading the reviewer now ` +
+              `would unload them. Waited ${Math.round(waitForIdleMs / 1000)}s — retry the review ` +
+              `when idle.`,
           }
         }
 
@@ -534,7 +631,7 @@ export default Plugin.define({
         // of creating. Only create when none exists.
         const findExistingReviewChild = async (): Promise<string | undefined> => {
           try {
-            const page = (await ctx.session.list({ parentID: context.sessionID, limit: 50 })) as any
+            const page = (await raceWithAbort(ctx.session.list({ parentID: context.sessionID, limit: 50 }))) as any
             for (const child of page?.data ?? []) {
               if (!child?.id || child.id === context.sessionID) continue
               if (child.agent !== reviewerAgent) continue
@@ -545,13 +642,14 @@ export default Plugin.define({
               if (typeof created === "number" && created < createStartedAt) continue // older review
               return child.id
             }
-          } catch {
+          } catch (err) {
+            if (signal.aborted) throw new Error("aborted")
             // best-effort: if reconciliation is impossible, fall through to create
           }
           return undefined
         }
         try {
-          const child = (await Promise.race([ctx.session.create(createParams), abortPromise])) as Record<string, any>
+          const child = (await raceWithAbort(ctx.session.create(createParams))) as Record<string, any>
           sessionID = child.id ?? child.sessionID
         } catch {
           if (signal.aborted) throw new Error("aborted") // deadline/caller abort wins over reconciliation
@@ -564,9 +662,10 @@ export default Plugin.define({
             // model/agent — on a single-model server that would silently review
             // with the wrong model. Fail closed instead.
             try {
-              const child = (await Promise.race([ctx.session.create(createParams), abortPromise])) as Record<string, any>
+              const child = (await raceWithAbort(ctx.session.create(createParams))) as Record<string, any>
               sessionID = child.id ?? child.sessionID
             } catch (err) {
+              if (signal.aborted) throw new Error("aborted")
               return {
                 content: `Could not create review session: ${(err as Error).message}. ` +
                   `The reviewer agent "${reviewerAgent}" must be registered: copy agents/reviewer.md ` +
@@ -585,49 +684,36 @@ export default Plugin.define({
         // this review against every other session, so the model switch to
         // the reviewer model is safe — but the gate is a point-in-time check:
         // another session can start work AFTER it passed. While the review is
-        // active, each poll also scans the busy registry for a NON-reviewer
-        // session that became busy mid-review; with the gate enabled that is
-        // interference (its request could unload the reviewer model on a
-        // model-swap server): fail closed and abort. With the gate disabled
-        // (waitForIdleMs <= 0, user-declared multi-model server) there is no
-        // model swap to protect, so no interference abort.
+        // active, each poll also scans ALL listed sessions (plus registry
+        // fallbacks) for a NON-reviewer session that became busy mid-review;
+        // with the gate enabled that is interference (its request could unload
+        // the reviewer model on a model-swap server): fail closed and abort.
+        // With the gate disabled (waitForIdleMs <= 0, user-declared multi-model
+        // server) there is no model swap to protect, so no interference abort.
         // The overall deadline (abortPromise) bounds every wait; the session
         // APIs accept no signal, so the races below ARE the enforcement.
         const detectInterference = async (): Promise<string | undefined> => {
-          for (const id of [...busySessions]) {
-            if (id === context.sessionID) continue // the caller: busy by definition
-            if (id === sessionID) continue // this review's own child
-            try {
-              const info = (await ctx.session.get({ sessionID: id })) as Record<string, any>
-              if (!isBusyInfo(info)) {
-                busySessions.delete(id) // stale registry entry
-                continue
-              }
-              if (isReviewChild(info, reviewerAgent)) continue // review work, not interference
-              return id
-            } catch {
-              busySessions.delete(id) // session gone
-            }
-          }
-          return undefined
+          const busy = await scanBusySessions()
+          return busy[0]
         }
-        await Promise.race([ctx.session.prompt({ sessionID, text: task, delivery: "queue" }), abortPromise])
-        let info = (await ctx.session.get({ sessionID })) as Record<string, any>
+        await raceWithAbort(ctx.session.prompt({ sessionID, text: task, delivery: "queue" }))
+        let info = (await raceWithAbort(ctx.session.get({ sessionID }))) as Record<string, any>
         if (signal.aborted) throw new Error("aborted")
         while (!info.outcome) {
           if (signal.aborted) throw new Error("aborted")
           if (waitForIdleMs > 0) {
             const interferer = await detectInterference()
+            if (signal.aborted) throw new Error("aborted")
             if (interferer) {
               interferenceDetail = interferer
               throw new Error("interference")
             }
           }
-          await Promise.race([ctx.session.wait({ sessionID }), abortPromise])
-          info = (await ctx.session.get({ sessionID })) as Record<string, any>
+          await raceWithAbort(ctx.session.wait({ sessionID }))
+          info = (await raceWithAbort(ctx.session.get({ sessionID }))) as Record<string, any>
           if (signal.aborted) throw new Error("aborted")
           if (!info.outcome) {
-            await Promise.race([sleep(reviewPollIntervalMs), abortPromise])
+            await raceWithAbort(sleepWithAbort(reviewPollIntervalMs, signal))
           }
         }
         if (!info.outcome) throw new Error("review did not reach a terminal state")
@@ -636,13 +722,17 @@ export default Plugin.define({
           // Surface the failure reason from the session's last idle message.
           let detail = ""
           try {
-            const msgs = (await ctx.session.context({ sessionID })) as any[]
+            const msgs = (await raceWithAbort(ctx.session.context({ sessionID }))) as any[]
             for (let i = msgs.length - 1; i >= 0; i--) {
               const m = msgs[i]
               if (m?.type === "idle" && m.error?.message) { detail = ` ${m.error.type}: ${m.error.message}`; break }
               if (m?.type === "assistant" && m.error?.message) { detail = ` ${m.error.type}: ${m.error.message}`; break }
             }
-          } catch { /* ignore */ }
+          } catch (err) {
+            if (signal.aborted) throw new Error("aborted")
+            // Best-effort failure detail; the outcome remains authoritative.
+          }
+          if (signal.aborted) throw new Error("aborted")
           return {
             content: `Review session ended with outcome "${info.outcome}".${detail} ` +
               `Reviewer session ${sessionID} kept for inspection.`,
@@ -650,7 +740,8 @@ export default Plugin.define({
         }
 
         // 7. Read findings from the last assistant message.
-        const messages = await ctx.session.context({ sessionID })
+        const messages = (await raceWithAbort(ctx.session.context({ sessionID }))) as any[]
+        if (signal.aborted) throw new Error("aborted")
         const findings = extractLastAssistantText(messages)
         reviewSessions.delete(sessionID)
         if (!findings) {

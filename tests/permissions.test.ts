@@ -115,3 +115,24 @@ test("effective behavior: the broad allow read * does NOT re-allow secrets", () 
   assert.equal(decide("read", "/home/user/.ssh/id_rsa"), "deny")
   assert.equal(decide("read", "/proj/src/app.ts"), "allow")
 })
+
+test("grep and glob mirror every secret deny and retain the example exception", () => {
+  const readDenies = rules
+    .filter((r) => r.action === "read" && r.effect === "deny" && r.resource !== "*")
+    .map((r) => r.resource)
+  for (const action of ["grep", "glob"]) {
+    assert.deepEqual(
+      rules.filter((r) => r.action === action && r.effect === "deny" && r.resource !== "*").map((r) => r.resource),
+      readDenies,
+      `${action} must mirror the read secret patterns`,
+    )
+    assert.equal(decide(action, "/proj/.env"), "deny")
+    assert.equal(decide(action, "/proj/.env.local"), "deny")
+    assert.equal(decide(action, "/proj/certs/server.pem"), "deny")
+    assert.equal(decide(action, "/home/user/.ssh/id_rsa"), "deny")
+    assert.equal(decide(action, "/proj/credentials.json"), "deny")
+    assert.equal(decide(action, "/proj/.env.example"), "allow")
+    assert.equal(decide(action, "/proj/src/.env.example"), "allow")
+    assert.equal(decide(action, "/proj/src/app.ts"), "allow")
+  }
+})

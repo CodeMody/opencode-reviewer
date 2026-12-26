@@ -58,6 +58,26 @@ export const DEFAULT_REVIEW_EFFORT = "high"
 // mutating actions a deny-list would miss (execute/code-mode, patch, write, ...).
 // Action names verified against the OpenCode 2.6 permission schema and the
 // built-in explore agent, which uses this exact deny-first pattern.
+const SECRET_DENY_RESOURCES = [
+  "*.env",
+  "*.env.*",
+  // Credential and secret files: private keys, SSH material, cloud/GPG state
+  // directories, and credential stores. Deliberately narrow — ordinary source
+  // files must stay readable.
+  "*.pem",
+  "*.key",
+  "*id_rsa*",
+  "*id_ed25519*",
+  "*.ssh/*",
+  "*.aws/*",
+  "*.gnupg/*",
+  "*credentials*",
+] as const
+
+function secretDenyRules(action: "read" | "grep" | "glob") {
+  return SECRET_DENY_RESOURCES.map((resource) => ({ action, resource, effect: "deny" as const }))
+}
+
 export const READ_ONLY_PERMISSIONS = [
   { action: "*", resource: "*", effect: "deny" as const },
   { action: "read", resource: "*", effect: "allow" as const },
@@ -67,23 +87,16 @@ export const READ_ONLY_PERMISSIONS = [
   // the review task supplies the file list, so reads outside the workspace
   // stay denied by the deny-first default.
   // Session rules evaluate AFTER agent rules (last match wins), so the agent
-  // file's .env protections would be re-overridden by the allow read * above.
-  // Mirror them here: the reviewer must not read secrets; .env.example (a
-  // harmless template) stays readable. Every deny rule comes AFTER the broad
-  // allows so last-match-wins keeps it effective.
-  { action: "read", resource: "*.env", effect: "deny" as const },
-  { action: "read", resource: "*.env.*", effect: "deny" as const },
-  // Credential and secret files: private keys, SSH material, cloud/GPG state
-  // directories, and credential stores. Deliberately narrow — ordinary source
-  // files must stay readable.
-  { action: "read", resource: "*.pem", effect: "deny" as const },
-  { action: "read", resource: "*.key", effect: "deny" as const },
-  { action: "read", resource: "*id_rsa*", effect: "deny" as const },
-  { action: "read", resource: "*id_ed25519*", effect: "deny" as const },
-  { action: "read", resource: "*.ssh/*", effect: "deny" as const },
-  { action: "read", resource: "*.aws/*", effect: "deny" as const },
-  { action: "read", resource: "*.gnupg/*", effect: "deny" as const },
-  { action: "read", resource: "*credentials*", effect: "deny" as const },
+  // file's .env protections would be re-overridden by the broad allows above.
+  // Mirror the secret denies for every content/path search action, not just
+  // read: grep and glob must not become a side channel around those rules.
+  // Every deny rule comes AFTER the broad allows so last-match-wins keeps it
+  // effective. The example-template allows are restored last for each action.
+  ...secretDenyRules("read"),
+  ...secretDenyRules("grep"),
+  ...secretDenyRules("glob"),
+  { action: "grep", resource: "*.env.example", effect: "allow" as const },
+  { action: "glob", resource: "*.env.example", effect: "allow" as const },
   { action: "read", resource: "*.env.example", effect: "allow" as const },
 ]
 
@@ -566,11 +579,15 @@ function addShellFile(
 
 const WRITE_CALL_PATTERNS = [
   /(?:Path|path)\(\s*(['"])([^'"]+)\1\s*\)\s*\.\s*(?:write_text|write_bytes)\s*\(/g,
-  /(?:writeFileSync|writeFile|outputFileSync|outputFile)\(\s*(['"])([^'"]+)\1/g,
+  /(?:writeFileSync|writeFile|outputFileSync|outputFile|appendFileSync|appendFile|rmSync|rm|unlinkSync|unlink|truncateSync|truncate)\(\s*(['"])([^'"]+)\1/g,
+  /(?:File\.(?:write|writeText)|os\.(?:remove|unlink))\(\s*(['"])([^'"]+)\1/g,
   /(?:open|openSync)\(\s*(['"])([^'"]+)\1\s*,\s*(['"])[wa+x]/g,
 ]
+// Language-level writes are recognized even when they occur inside an inline
+// interpreter argument. The open() alternative remains mode-sensitive so a
+// read-only open() is not mistaken for a mutation.
 const WRITE_CALL_PATTERN =
-  /\.(?:write_text|write_bytes)\s*\(|\b(?:writeFileSync|writeFile|outputFileSync|outputFile)\s*\(|\b(?:open|openSync)\s*\([^)]*["'][wa+x]/g
+  /\.(?:write_text|write_bytes|unlink|rename|mkdir|rmdir)\s*\(|\b(?:writeFileSync|writeFile|outputFileSync|outputFile|appendFileSync|appendFile|rmSync|rm|unlinkSync|unlink|renameSync|rename|copyFileSync|copyFile|mkdirSync|mkdir|truncateSync|truncate|chmodSync|chmod|chownSync|chown|symlinkSync|symlink|linkSync|link)\s*\(|\b(?:File\.(?:write|writeText|delete|remove|rename|copy)|os\.(?:remove|unlink|rename|replace|mkdir|makedirs|rmdir|system)|shutil\.(?:move|copy|copyfile|rmtree)|subprocess\.(?:run|call|Popen)|child_process\.(?:exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)|execSync|spawnSync|execFileSync|eval|exec|system)\s*\(|\b(?:open|openSync)\s*\([^)]*["'][wa+x]/g
 
 // Package managers whose install/add/remove actions rewrite the project
 // manifest (and their lockfile).
@@ -586,9 +603,9 @@ const PACKAGE_MANAGER_ACTIONS = ["install", "add", "update", "remove", "uninstal
 // the branch/patch contents, so they are flagged without attribution.
 const MUTATING_GIT_SUBCOMMANDS = ["apply", "checkout", "switch", "restore"]
 
-// Interpreters that execute a script file. The script path is the INPUT of
-// the command; whatever the script writes is unknown, so execution is flagged
-// without attribution.
+// Interpreters that execute a script file or inline code. Script paths and
+// unattributable inline mutations are flagged; literal inline writes are
+// inspected separately so known paths can still be attributed.
 const INTERPRETER_NAMES = new Set([
   "python",
   "python3",
@@ -603,10 +620,81 @@ const INTERPRETER_NAMES = new Set([
   "ruby",
   "php",
 ])
-// A token that looks like a script path (extension-based), so interpreter
-// arguments that are clearly inline code (quotes, parentheses, ...) never
-// match.
-const SCRIPT_PATH_PATTERN = /^[\w@.\/~-]+\.(?:js|mjs|cjs|jsx|ts|tsx|py|sh|bash|zsh|pl|rb|php)$/i
+// Inline interpreter arguments are code, not script paths. Keep their option
+// names here so harmless expressions such as `node -e "console.log(1)"` remain
+// quiet, while code containing a mutation is inspected rather than ignored.
+const INLINE_INTERPRETER_OPTIONS: Record<string, readonly string[]> = {
+  python: ["-c", "--command"],
+  python3: ["-c", "--command"],
+  node: ["-e", "--eval", "-p", "--print"],
+  deno: ["eval"],
+  bun: ["-e", "--eval"],
+  sh: ["-c"],
+  bash: ["-c"],
+  zsh: ["-c"],
+  fish: ["-c"],
+  perl: ["-e", "--eval"],
+  ruby: ["-e", "--eval"],
+  php: ["-r", "--code"],
+}
+const SHELL_INTERPRETER_NAMES = new Set(["sh", "bash", "zsh", "fish"])
+const INTERPRETER_MODULE_OPTIONS: Record<string, readonly string[]> = {
+  python: ["-m", "--module"],
+  python3: ["-m", "--module"],
+  node: ["-r", "--require", "--import", "--loader", "--experimental-loader"],
+  ruby: ["-r", "--require"],
+  perl: ["-M"],
+}
+
+function interpreterBaseName(name: string): string {
+  const base = path.basename(name)
+  if (/^python\d+(?:\.\d+)*$/.test(base)) return base.startsWith("python2") ? "python" : "python3"
+  if (base === "nodejs") return "node"
+  return base
+}
+
+function isInterpreterName(name: string): boolean {
+  const base = path.basename(name)
+  return (
+    INTERPRETER_NAMES.has(interpreterBaseName(name)) ||
+    /^python\d+(?:\.\d+)*$/.test(base) ||
+    base === "nodejs"
+  )
+}
+
+function hasInterpreterModuleExecution(name: string, args: readonly ShellToken[]): boolean {
+  const options = INTERPRETER_MODULE_OPTIONS[interpreterBaseName(name)] ?? []
+  return args.some((arg) => {
+    if (arg.operator) return false
+    return options.some(
+      (option) =>
+        arg.value === option ||
+        (option.startsWith("--") && arg.value.startsWith(`${option}=`)) ||
+        (option.length === 2 && arg.value.startsWith(option) && arg.value.length > 2),
+    )
+  })
+}
+
+function inlineInterpreterCode(
+  name: string,
+  args: readonly ShellToken[],
+): { option: boolean; code?: string } {
+  const options = INLINE_INTERPRETER_OPTIONS[interpreterBaseName(name)] ?? []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg.operator) break
+    for (const option of options) {
+      if (arg.value === option) {
+        const code = args[i + 1]
+        return { option: true, code: code && !code.operator ? code.value : undefined }
+      }
+      if (option.startsWith("--") && arg.value.startsWith(`${option}=`)) {
+        return { option: true, code: arg.value.slice(option.length + 1) }
+      }
+    }
+  }
+  return { option: false }
+}
 
 // Commands invoked by path ("./script", "/opt/tool") run a local program that
 // can write anywhere; flagged without attribution.
@@ -618,10 +706,12 @@ function shellAttribution(
   command: string,
   workdir: string | undefined,
   projectRoot: string | undefined,
+  languageOnly = false,
 ): { files: string[]; incomplete: boolean } {
   const files = new Set<string>()
   const masked = maskHereDocuments(command)
   const tokens = shellTokens(masked)
+  const inlineCodes: Array<{ code: string; shell: boolean }> = []
   let potential = false
   let incomplete = false
 
@@ -646,92 +736,137 @@ function shellAttribution(
   // Redirection is the most common shell-created-file form. Here-document
   // bodies are masked so their contents cannot be mistaken for shell commands.
   const writeOperators = new Set([">", ">>", "2>", "2>>", "&>", "&>>"])
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i]
-    if (!token.operator || !writeOperators.has(token.value)) continue
-    const target = tokens[i + 1]
-    mutate(target && !target.operator ? [target.value] : [], !target || target.operator)
+  if (!languageOnly) {
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]
+      if (!token.operator || !writeOperators.has(token.value)) continue
+      const target = tokens[i + 1]
+      mutate(target && !target.operator ? [target.value] : [], !target || target.operator)
+    }
   }
 
-  for (const group of shellGroups(tokens)) {
-    const index = commandIndex(group)
-    const name = group[index]?.value
-    if (!name) continue
-    const args = group.slice(index + 1)
-    if (["npm", "pnpm", "yarn", "bun"].includes(name)) {
-      const action = args.findIndex((arg) => !arg.operator && PACKAGE_MANAGER_ACTIONS.includes(arg.value))
-      if (action >= 0) {
-        // With options before the action, the package directory cannot be
-        // inferred safely from this command alone.
-        if (action === 0) {
-          mutate(["package.json", PACKAGE_MANAGER_LOCKFILES[name]])
-        } else {
-          mutate([], true)
+  if (!languageOnly) {
+    for (const group of shellGroups(tokens)) {
+      const index = commandIndex(group)
+      const name = group[index]?.value
+      if (!name) continue
+      const args = group.slice(index + 1)
+      if (["npm", "pnpm", "yarn", "bun"].includes(name)) {
+        const action = args.findIndex((arg) => !arg.operator && PACKAGE_MANAGER_ACTIONS.includes(arg.value))
+        if (action >= 0) {
+          // With options before the action, the package directory cannot be
+          // inferred safely from this command alone.
+          if (action === 0) {
+            mutate(["package.json", PACKAGE_MANAGER_LOCKFILES[name]])
+          } else {
+            mutate([], true)
+          }
         }
+      } else if (name === "tee") {
+        const targets: string[] = []
+        for (const arg of args) {
+          if (arg.operator) break
+          if (!arg.value.startsWith("-")) targets.push(arg.value)
+        }
+        if (targets.length > 0) mutate(targets)
+      } else if (name === "sed" && args.some((arg) => arg.value === "-i" || arg.value.startsWith("-i") || arg.value === "--in-place")) {
+        const targets: string[] = []
+        let expectArgument = false
+        let expressionSeen = false
+        for (const arg of args) {
+          if (arg.operator) break
+          if (expectArgument) {
+            expectArgument = false
+            expressionSeen = true
+            continue
+          }
+          if (["-e", "--expression", "-f", "--file"].includes(arg.value)) {
+            expectArgument = true
+            expressionSeen = true
+            continue
+          }
+          if (arg.value.startsWith("-")) continue
+          if (!expressionSeen) {
+            expressionSeen = true
+            continue // sed script
+          }
+          targets.push(arg.value)
+        }
+        mutate(targets, targets.length === 0)
+      } else if (["cp", "mv", "rm", "touch", "ln"].includes(name)) {
+        const operands = args.filter((arg) => !arg.operator && !arg.value.startsWith("-")).map((arg) => arg.value)
+        const selected = name === "cp" || name === "ln" ? operands.slice(-1) : operands
+        mutate(selected, selected.length === 0)
+      } else if (name === "git") {
+        // Working-tree mutations (apply/checkout/switch/restore): the changed
+        // files depend on the patch or branch contents, so warn instead of
+        // silently ignoring them.
+        const subcommand = args.find((arg) => !arg.operator && !arg.value.startsWith("-"))
+        if (subcommand && MUTATING_GIT_SUBCOMMANDS.includes(subcommand.value)) mutate([], true)
+      } else if (name === "pip" || name === "pip3") {
+        // Environment-level installs mutate the Python environment; no project
+        // file can be attributed from the command alone.
+        const action = args.findIndex((arg) => !arg.operator && ["install", "uninstall"].includes(arg.value))
+        if (action >= 0) mutate([], true)
       }
-    } else if (name === "tee") {
-      const targets: string[] = []
-      for (const arg of args) {
-        if (arg.operator) break
-        if (!arg.value.startsWith("-")) targets.push(arg.value)
-      }
-      if (targets.length > 0) mutate(targets)
-    } else if (name === "sed" && args.some((arg) => arg.value === "-i" || arg.value.startsWith("-i") || arg.value === "--in-place")) {
-      const targets: string[] = []
-      let expectArgument = false
-      let expressionSeen = false
-      for (const arg of args) {
-        if (arg.operator) break
-        if (expectArgument) {
-          expectArgument = false
-          expressionSeen = true
-          continue
-        }
-        if (["-e", "--expression", "-f", "--file"].includes(arg.value)) {
-          expectArgument = true
-          expressionSeen = true
-          continue
-        }
-        if (arg.value.startsWith("-")) continue
-        if (!expressionSeen) {
-          expressionSeen = true
-          continue // sed script
-        }
-        targets.push(arg.value)
-      }
-      mutate(targets, targets.length === 0)
-    } else if (["cp", "mv", "rm", "touch", "ln"].includes(name)) {
-      const operands = args.filter((arg) => !arg.operator && !arg.value.startsWith("-")).map((arg) => arg.value)
-      const selected = name === "cp" || name === "ln" ? operands.slice(-1) : operands
-      mutate(selected, selected.length === 0)
-    } else if (name === "git") {
-      // Working-tree mutations (apply/checkout/switch/restore): the changed
-      // files depend on the patch or branch contents, so warn instead of
-      // silently ignoring them.
-      const subcommand = args.find((arg) => !arg.operator && !arg.value.startsWith("-"))
-      if (subcommand && MUTATING_GIT_SUBCOMMANDS.includes(subcommand.value)) mutate([], true)
-    } else if (name === "pip" || name === "pip3") {
-      // Environment-level installs mutate the Python environment; no project
-      // file can be attributed from the command alone.
-      const action = args.findIndex((arg) => !arg.operator && ["install", "uninstall"].includes(arg.value))
-      if (action >= 0) mutate([], true)
-    }
 
-    // Script execution is checked independently of the name-based rules above
-    // (bun is both a package manager and a runtime): an interpreter running a
-    // script file, or any command invoked by path, can write anywhere.
-    if (INTERPRETER_NAMES.has(name)) {
-      const script = args.find((arg) => !arg.operator && !arg.value.startsWith("-"))
-      if (script && SCRIPT_PATH_PATTERN.test(script.value)) mutate([], true)
-    } else if (isPathFormCommand(name)) {
-      mutate([], true)
+      // Script execution is checked independently of the name-based rules above
+      // (bun is both a package manager and a runtime): an interpreter running a
+      // script, module, stdin program, or any command invoked by path can write
+      // anywhere. Inline code is inspected separately below.
+      if (isPathFormCommand(name)) {
+        mutate([], true)
+      } else if (isInterpreterName(name)) {
+        const normalized = interpreterBaseName(name)
+        if (hasInterpreterModuleExecution(normalized, args)) mutate([], true)
+        const inline = inlineInterpreterCode(normalized, args)
+        if (inline.option) {
+          if (inline.code === undefined) mutate([], true)
+          else {
+            inlineCodes.push({
+              code: inline.code,
+              shell: SHELL_INTERPRETER_NAMES.has(normalized),
+            })
+          }
+        } else {
+          const script = args.find(
+            (arg) => !arg.operator && (arg.value === "-" || !arg.value.startsWith("-")),
+          )
+          const packageManagerCommand =
+            normalized === "bun" && script !== undefined && PACKAGE_MANAGER_ACTIONS.includes(script.value)
+          if (script && !packageManagerCommand) mutate([], true)
+          const stdinScript = args.some(
+            (arg) =>
+              !arg.operator &&
+              (arg.value === "-" || (SHELL_INTERPRETER_NAMES.has(normalized) && arg.value === "-s")),
+          )
+          if (stdinScript) mutate([], true)
+        }
+      }
+      // These shell forms execute additional code or delete recursively; their
+      // changed paths cannot be inferred from the outer command alone.
+      if (["eval", "source", "."].includes(name)) mutate([], true)
+      if (name === "find" && args.some((arg) => ["-delete", "-exec", "-execdir"].includes(arg.value))) {
+        mutate([], true)
+      }
     }
+  }
+
+  // Analyze inline code with the same attribution rules. Shell interpreters
+  // need shell parsing (redirection and nested commands); other interpreters
+  // use language-level write recognition only, so comparisons such as `1 > 0`
+  // are not misread as shell redirection.
+  for (const inline of inlineCodes) {
+    const attribution = shellAttribution(inline.code, workdir, projectRoot, !inline.shell)
+    for (const file of attribution.files) files.add(file)
+    if (attribution.files.length > 0 || attribution.incomplete) potential = true
+    if (attribution.incomplete) incomplete = true
   }
 
   // apply_patch and language-level writes often use here-documents. Inspect
   // the original command for these explicit literal paths, not its shell
   // redirection tokens (whose bodies were masked above).
-  if (/\bapply_patch\b/.test(command)) {
+  if (!languageOnly && /\bapply_patch\b/.test(command)) {
     const targets = [...command.matchAll(/^\s*\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/gm)].map(
       (match) => match[1].trim().replace(/^(['"])(.*)\1$/, "$2"),
     )

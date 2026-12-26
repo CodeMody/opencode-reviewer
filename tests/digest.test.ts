@@ -614,6 +614,22 @@ test("buildWorkDigest: legacy child task text is complete but excluded from the 
   assert.ok(!task.includes("…"))
 })
 
+function collectShellCommands(commands: string[]) {
+  const into = new Set<string>()
+  const messages = commands.map((command) => ({
+    type: "assistant",
+    content: [
+      {
+        type: "tool",
+        name: "shell",
+        state: { status: "completed", input: { command, workdir: "/project" }, metadata: { exit: 0 } },
+      },
+    ],
+  }))
+  const warnings = collectChangedFiles(messages, into, { projectRoot: "/project" })
+  return { warnings, files: [...into].sort() }
+}
+
 test("collectChangedFiles: live shell records without files ignore reads and temporary output", () => {
   const root = "/home/testuser"
   const plugin = ".config/opencode/plugins/opencode-reviewer"
@@ -838,6 +854,65 @@ test("collectChangedFiles: read-only command forms still produce no warnings", (
   const warnings = collectChangedFiles(messages, into, { projectRoot: "/project" })
   assert.equal(warnings, 0)
   assert.deepEqual([...into], [])
+})
+
+test("collectChangedFiles: inline interpreter writes are attributed or warned", () => {
+  const literal = collectShellCommands([
+    `python -c "from pathlib import Path; Path('src/inline.py').write_text('x')"`,
+    `node -e "require('fs').writeFileSync('src/inline.js', 'x')"`,
+    `ruby -e "File.write('src/inline.rb', 'x')"`,
+    `bash -c "echo x > src/inline.sh"`,
+    `bash -c "rm src/inline-remove.sh"`,
+  ])
+  assert.equal(literal.warnings, 0)
+  assert.deepEqual(literal.files, [
+    "src/inline-remove.sh",
+    "src/inline.js",
+    "src/inline.py",
+    "src/inline.rb",
+    "src/inline.sh",
+  ])
+
+  const dynamic = collectShellCommands([
+    `node -e "require('fs').renameSync('src/a.ts', 'src/b.ts')"`,
+    `python -c "import os; os.rename('src/a.py', 'src/b.py')"`,
+    `python -c "import os; os.system('echo x > src/system.py')"`,
+    `bash -c "echo x > $OUTPUT"`,
+    `bash -c "eval 'rm src/eval.sh'"`,
+    `find . -delete`,
+  ])
+  assert.equal(dynamic.warnings, 6)
+  assert.deepEqual(dynamic.files, [])
+})
+
+test("collectChangedFiles: interpreter module, stdin, and subcommand execution warn", () => {
+  const commands = [
+    "python script",
+    `python3.11 -c "import os; os.rename('src/a.py', 'src/b.py')"`,
+    "deno run src/run.ts",
+    `node --require ./setup.js -e "console.log(1)"`,
+    "python -",
+    "bash -s",
+    `ruby -r ./setup.rb -e "puts 'hi'"`,
+    `perl -MStrict -e "print 'hi'"`,
+  ]
+  const result = collectShellCommands(commands)
+  assert.equal(result.warnings, commands.length)
+  assert.deepEqual(result.files, [])
+})
+
+test("collectChangedFiles: harmless inline interpreter code stays quiet", () => {
+  const result = collectShellCommands([
+    `python -c "print('hello')"`,
+    `python -c "print(1 > 0)"`,
+    `node -e "console.log(1)"`,
+    `node -e "if (1 > 0) console.log('ok')"`,
+    `ruby -e "puts 'hello'"`,
+    `php -r "echo 'hello';"`,
+    `bash -c "echo hi"`,
+  ])
+  assert.equal(result.warnings, 0)
+  assert.deepEqual(result.files, [])
 })
 
 test("collectChangedFiles: multiline scripts analyze every command", () => {

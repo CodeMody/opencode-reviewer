@@ -8,7 +8,7 @@ An [OpenCode](https://opencode.ai) plugin that adds a blocking `review` tool: it
 
 Servers that swap the loaded model per request (e.g. llama.cpp-style single-GPU servers) thrash under concurrent cross-model calls: a request for a different model unloads the one that is running. A naive cross-model review (e.g. launching a reviewer subagent) hits exactly that path. This plugin serializes safely:
 
-- keeps a live busy-session registry fed by OpenCode's event stream
+- combines a live event-fed busy-session registry with paginated session listings, so missed events and sessions that went busy before plugin load are checked
 - waits out all other sessions (up to 2 minutes) before starting, so the model switch (main → reviewer → main) is safe across **all** sessions
 - the review is the only cross-model operation allowed; reviewers are never launched through the subagent tool
 
@@ -19,15 +19,17 @@ On servers that serve multiple models **concurrently** (vLLM, Ollama, LM Studio)
 - registers a `review` tool with `model` (required), `focus`, and `effort` parameters
 - resolves model names against the live server list + the OpenCode catalog (fuzzy match; wire ids like `Alpha-7B-Instruct` map to catalog ids like `alpha-7b`)
 - builds a work digest from the session history (changed files, subagent work, location map) so the reviewer knows exactly what was done — an empty digest means the review is NOT started (no blind directory scan)
+- attributes literal inline interpreter writes and warns about mutating shell forms whose paths cannot be determined
+- denies secret paths for `read`, `grep`, and `glob`; `.env.example` remains allowed as a harmless template
 - forces reasoning effort `high` on the reviewer session only (via the context hook), leaving the main session untouched
 - ships the `/review` slash command (`commands/review.md`) and the reviewer agent definition (`agents/reviewer.md`)
 
 ## Concurrency and limitations
 
 - **Reviews are serialized.** Concurrent `review` calls are queued by a plugin-level lock: the second waits for the first to reach a terminal state before it starts. Two reviews never load the reviewer model at the same time, and each queued review gets a full `timeoutMs` budget of its own.
-- **Interference aborts the review.** The pre-review busy gate is a point-in-time check: another session can start work right after it passed. While a review is active, every status poll re-scans the busy-session registry; if a NON-reviewer session became busy mid-review and the gate is enabled (`waitForIdleMs > 0`), the review fails closed — the reviewer session is interrupted and the tool tells you to retry when idle. On servers that serve multiple models concurrently (`waitForIdleMs <= 0`) no interference abort happens.
+- **Interference aborts the review.** The pre-review busy gate is a point-in-time check: another session can start work right after it passed. While a review is active, every status poll scans all listed sessions (with registry fallback for entries missing from a listing); if a NON-reviewer session became busy mid-review and the gate is enabled (`waitForIdleMs > 0`), the review fails closed — the reviewer session is interrupted and the tool tells you to retry when idle. On servers that serve multiple models concurrently (`waitForIdleMs <= 0`) no interference abort happens.
 - **Residual limitation.** The plugin API cannot gate or delay OTHER sessions' requests: hooks can observe or transform prompts, but blocking an unrelated session indefinitely would hang it without explanation, and the prompt hook does not carry the target model, so the plugin cannot even tell whether the request would hit the review server. Ordinary work started in another session after the gate passed therefore cannot be prevented — it can only be detected, and the review then aborts fail-closed. The pre-review gate minimizes the window; the detection is also conservative (any busy non-reviewer session triggers the abort, even if its request might target a different server).
-- **The whole review is bounded by one deadline.** `timeoutMs` applies to the ENTIRE review through a single abort controller: model fetch, digest, busy gate, session create, prompt, wait loop, and findings read. Session APIs that accept no signal are enforced via abort races and post-stage checks; the cleanup interrupt is bounded separately so it can never hang the review.
+- **The whole review is bounded by one deadline.** `timeoutMs` applies to the ENTIRE review through a single abort controller: model fetch, catalog/digest initialization, busy gate, session create, prompt, wait loop, and findings read. Session and server RPCs that accept no signal are enforced via abort races and post-stage checks; sleeps clean up their timers on abort, and the cleanup interrupt is bounded separately so it can never hang the review.
 
 ## Install
 
@@ -107,7 +109,7 @@ Plugin options (inside the `plugins` entry in `opencode.json`):
 | `providerID`         | (unset)                                              | OpenCode provider id; when unset, resolved from the catalog by wire-id match      |
 | `timeoutMs`          | `1800000` (30 min)                                   | Overall deadline for the ENTIRE review (model fetch → digest → gate → create → prompt → wait → findings) |
 | `waitForIdleMs`      | `120000` (2 min)                                     | Max wait for other sessions to go idle; `<= 0` skips the busy wait entirely       |
-| `pollIntervalMs`     | `2000`                                               | Busy-registry polling interval                                                   |
+| `pollIntervalMs`     | `2000`                                               | Busy-session polling interval                                                    |
 | `reviewPollIntervalMs` | `500`                                              | Reviewer status polling interval                                                 |
 | `reviewerAgent`      | `reviewer`                                           | Agent used for reviewer child sessions; must be registered in `~/.config/opencode/agents/` (copy `agents/reviewer.md`) |
 | `apiKey`             | (unset)                                              | Bearer token for the server's `/v1/models` query; falls back to `$OPENCODE_REVIEWER_API_KEY` |

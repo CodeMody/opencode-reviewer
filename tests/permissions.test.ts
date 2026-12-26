@@ -1,6 +1,7 @@
 // READ_ONLY_PERMISSIONS tests: deny-first allow-list structure plus a
 // last-match-wins simulator (OpenCode's evaluation semantics) to pin the
-// effective behavior of the rule list.
+// effective behavior of the rule list. Posture: read/glob/grep inside the
+// project only (no external_directory), credential/secret files denied.
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { READ_ONLY_PERMISSIONS } from "../logic.ts"
@@ -35,10 +36,20 @@ test("read-only actions are allowed on any resource", () => {
   assert.ok(allowed.includes("read"))
   assert.ok(allowed.includes("glob"))
   assert.ok(allowed.includes("grep"))
-  assert.ok(allowed.includes("external_directory"))
 })
 
-test(".env deny trio comes AFTER the broad allows; .env.example allow is LAST", () => {
+test("external_directory is NOT allowed (reviewer stays inside the project)", () => {
+  assert.ok(
+    !rules.some((r) => r.action === "external_directory" && r.effect === "allow"),
+    "no external_directory allow rule may exist",
+  )
+  // The review task supplies the file list; the reviewer works inside the
+  // project, so out-of-workspace access falls through to the deny-first default.
+  assert.equal(decide("external_directory", "/etc/hosts"), "deny")
+  assert.equal(decide("external_directory", "/home/user"), "deny")
+})
+
+test("secret deny rules come AFTER the broad allows; .env.example allow is LAST", () => {
   const iAllowRead = rules.findIndex((r) => r.action === "read" && r.resource === "*" && r.effect === "allow")
   const iDenyEnv = rules.findIndex((r) => r.action === "read" && r.resource === "*.env" && r.effect === "deny")
   const iDenyEnvDot = rules.findIndex((r) => r.action === "read" && r.resource === "*.env.*" && r.effect === "deny")
@@ -47,13 +58,22 @@ test(".env deny trio comes AFTER the broad allows; .env.example allow is LAST", 
   assert.ok(iDenyEnv > iAllowRead, ".env deny must follow allow read *")
   assert.ok(iDenyEnvDot > iDenyEnv, "*.env.* deny must follow *.env deny")
   assert.equal(iAllowExample, rules.length - 1, "*.env.example allow must be the last rule (last-match-wins)")
+  // Every specific deny rule (other than the deny-first wildcard) sits after
+  // the broad allows, so last-match-wins keeps it effective.
+  for (const [index, rule] of rules.entries()) {
+    if (rule.effect === "deny" && rule.resource !== "*") {
+      assert.ok(index > iAllowRead, `deny rule ${rule.resource} must follow allow read *`)
+    }
+  }
 })
 
 test("effective behavior: normal reads allowed, mutations denied", () => {
   assert.equal(decide("read", "/proj/src/app.ts"), "allow")
+  assert.equal(decide("read", "/proj/package.json"), "allow")
+  assert.equal(decide("read", "/proj/README.md"), "allow")
+  assert.equal(decide("read", "/proj/src/identifier.rs"), "allow") // not an SSH key name
   assert.equal(decide("glob", "/proj/**"), "allow")
   assert.equal(decide("grep", "/proj"), "allow")
-  assert.equal(decide("external_directory", "/etc/hosts"), "allow")
   assert.equal(decide("write", "/proj/src/app.ts"), "deny")
   assert.equal(decide("edit", "/proj/src/app.ts"), "deny")
   assert.equal(decide("execute", "/bin/sh"), "deny")
@@ -70,8 +90,28 @@ test("effective behavior: .env secrets denied, .env.example allowed", () => {
   assert.equal(decide("read", "/proj/src/.env.example"), "allow")
 })
 
-test("effective behavior: the broad allow read * does NOT re-allow .env files", () => {
-  // Last-match-wins: deny *.env / *.env.* sit after allow read *.
+test("effective behavior: credential and secret files are denied", () => {
+  // Private keys and key material.
+  assert.equal(decide("read", "/proj/certs/server.pem"), "deny")
+  assert.equal(decide("read", "/proj/certs/signing.key"), "deny")
+  // SSH material.
+  assert.equal(decide("read", "/home/user/.ssh/id_rsa"), "deny")
+  assert.equal(decide("read", "/home/user/.ssh/id_ed25519"), "deny")
+  assert.equal(decide("read", "/home/user/.ssh/config"), "deny")
+  assert.equal(decide("read", "/proj/.ssh/known_hosts"), "deny")
+  // Cloud credentials and GPG state.
+  assert.equal(decide("read", "/home/user/.aws/credentials"), "deny")
+  assert.equal(decide("read", "/home/user/.aws/config"), "deny")
+  assert.equal(decide("read", "/home/user/.gnupg/secring.gpg"), "deny")
+  // Files named like credential stores.
+  assert.equal(decide("read", "/proj/src/credentials.ts"), "deny")
+  assert.equal(decide("read", "/proj/credentials.json"), "deny")
+})
+
+test("effective behavior: the broad allow read * does NOT re-allow secrets", () => {
+  // Last-match-wins: every deny pattern sits after allow read *.
   assert.equal(decide("read", "/proj/.env"), "deny")
   assert.equal(decide("read", "/proj/.env.example"), "allow")
+  assert.equal(decide("read", "/home/user/.ssh/id_rsa"), "deny")
+  assert.equal(decide("read", "/proj/src/app.ts"), "allow")
 })

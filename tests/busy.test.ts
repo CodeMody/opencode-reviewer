@@ -34,16 +34,30 @@ test("isBusyInfo: no busy timestamp -> not busy", () => {
 // isReviewChild — review children are not "work".
 // ---------------------------------------------------------------------------
 
-test("isReviewChild: reviewer agent or 'Review:' title", () => {
+test("isReviewChild: the reviewer agent identifies a review child", () => {
   assert.equal(isReviewChild({ id: "x", agent: "reviewer", title: "anything" }), true)
-  assert.equal(isReviewChild({ id: "x", title: "Review: Beta-13B-Chat" }), true)
+  assert.equal(isReviewChild({ id: "x", agent: "reviewer" }), true)
+})
+
+test("isReviewChild: a 'Review:' title alone is NOT a review child", () => {
+  // A normal work agent may legitimately use a "Review:" title; only the
+  // agent identifies a reviewer session, so such work stays in the digest.
+  assert.equal(isReviewChild({ id: "x", title: "Review: Beta-13B-Chat" }), false)
+  assert.equal(isReviewChild({ id: "x", agent: "general", title: "Review: Beta-13B-Chat" }), false)
+  assert.equal(isReviewChild({ id: "x", agent: "general", title: "review: lowercase" }), false)
+})
+
+test("isReviewChild: custom reviewer agent name", () => {
+  assert.equal(isReviewChild({ id: "x", agent: "code-reviewer" }, "code-reviewer"), true)
+  assert.equal(isReviewChild({ id: "x", agent: "reviewer" }, "code-reviewer"), false)
+  // default: "reviewer"
+  assert.equal(isReviewChild({ id: "x", agent: "code-reviewer" }), false)
+  assert.equal(isReviewChild({ id: "x", agent: "reviewer" }), true)
 })
 
 test("isReviewChild: normal children are not review children", () => {
   assert.equal(isReviewChild({ id: "x", agent: "general", title: "Fix the bug" }), false)
   assert.equal(isReviewChild({ id: "x", agent: "explore", title: "search stuff" }), false)
-  // case-sensitive prefix, matching the plugin's behavior
-  assert.equal(isReviewChild({ id: "x", title: "review: lowercase" }), false)
   assert.equal(isReviewChild({ id: "x" }), false)
   assert.equal(isReviewChild({}), false)
   assert.equal(isReviewChild(undefined), false)

@@ -63,15 +63,27 @@ export const READ_ONLY_PERMISSIONS = [
   { action: "read", resource: "*", effect: "allow" as const },
   { action: "glob", resource: "*", effect: "allow" as const },
   { action: "grep", resource: "*", effect: "allow" as const },
-  // external_directory gates reads outside the workspace; verified files can
-  // live outside the session location.
-  { action: "external_directory", resource: "*", effect: "allow" as const },
+  // No external_directory allowance: the reviewer works inside the project and
+  // the review task supplies the file list, so reads outside the workspace
+  // stay denied by the deny-first default.
   // Session rules evaluate AFTER agent rules (last match wins), so the agent
   // file's .env protections would be re-overridden by the allow read * above.
   // Mirror them here: the reviewer must not read secrets; .env.example (a
-  // harmless template) stays readable.
+  // harmless template) stays readable. Every deny rule comes AFTER the broad
+  // allows so last-match-wins keeps it effective.
   { action: "read", resource: "*.env", effect: "deny" as const },
   { action: "read", resource: "*.env.*", effect: "deny" as const },
+  // Credential and secret files: private keys, SSH material, cloud/GPG state
+  // directories, and credential stores. Deliberately narrow — ordinary source
+  // files must stay readable.
+  { action: "read", resource: "*.pem", effect: "deny" as const },
+  { action: "read", resource: "*.key", effect: "deny" as const },
+  { action: "read", resource: "*id_rsa*", effect: "deny" as const },
+  { action: "read", resource: "*id_ed25519*", effect: "deny" as const },
+  { action: "read", resource: "*.ssh/*", effect: "deny" as const },
+  { action: "read", resource: "*.aws/*", effect: "deny" as const },
+  { action: "read", resource: "*.gnupg/*", effect: "deny" as const },
+  { action: "read", resource: "*credentials*", effect: "deny" as const },
   { action: "read", resource: "*.env.example", effect: "allow" as const },
 ]
 
@@ -152,8 +164,23 @@ export async function fetchModels(baseURL: string, signal?: AbortSignal): Promis
   if (key) headers.Authorization = `Bearer ${key}`
   const res = await fetch(`${baseURL}/v1/models`, { headers, signal })
   if (!res.ok) throw new Error(`server /v1/models returned HTTP ${res.status}`)
-  const json = (await res.json()) as { data?: ServerModel[]; models?: ServerModel[] }
-  return json.data ?? json.models ?? []
+  const json: unknown = await res.json()
+  // Validate the payload shape before returning: callers assume the result is
+  // an array of model objects with string ids (flatMap/ID handling downstream).
+  // A malformed payload must fail here, with a descriptive error, instead of
+  // crashing outside the fetch error handler.
+  const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value)
+  if (!isPlainObject(json)) throw new Error("server /v1/models returned a malformed payload")
+  const raw = "data" in json ? json.data : "models" in json ? json.models : undefined
+  if (raw === undefined) return [] // neither field present: an empty model list
+  if (!Array.isArray(raw)) throw new Error("server /v1/models returned a malformed payload")
+  for (const entry of raw) {
+    if (!isPlainObject(entry) || typeof entry.id !== "string") {
+      throw new Error("server /v1/models returned a malformed payload")
+    }
+  }
+  return raw as ServerModel[]
 }
 
 export function buildCandidates(serverModels: ServerModel[], catalog: CatalogModel[]): Candidate[] {
@@ -394,6 +421,12 @@ function shellTokens(command: string): ShellToken[] {
       started = true
       continue
     }
+    // Newlines separate commands just like ";" — a multiline script must have
+    // every command analyzed, not only the first line.
+    if (char === "\n") {
+      operator("\n")
+      continue
+    }
     if (/\s/.test(char)) {
       flush()
       continue
@@ -442,7 +475,7 @@ function shellTokens(command: string): ShellToken[] {
 function shellGroups(tokens: readonly ShellToken[]): ShellToken[][] {
   const groups: ShellToken[][] = []
   let group: ShellToken[] = []
-  const separators = new Set([";", "&&", "||", "|", "&", "(", ")"])
+  const separators = new Set([";", "&&", "||", "|", "&", "(", ")", "\n"])
   for (const token of tokens) {
     if (token.operator && separators.has(token.value)) {
       if (group.length > 0) groups.push(group)
@@ -539,6 +572,48 @@ const WRITE_CALL_PATTERNS = [
 const WRITE_CALL_PATTERN =
   /\.(?:write_text|write_bytes)\s*\(|\b(?:writeFileSync|writeFile|outputFileSync|outputFile)\s*\(|\b(?:open|openSync)\s*\([^)]*["'][wa+x]/g
 
+// Package managers whose install/add/remove actions rewrite the project
+// manifest (and their lockfile).
+const PACKAGE_MANAGER_LOCKFILES: Record<string, string> = {
+  npm: "package-lock.json",
+  pnpm: "pnpm-lock.yaml",
+  yarn: "yarn.lock",
+  bun: "bun.lock",
+}
+const PACKAGE_MANAGER_ACTIONS = ["install", "add", "update", "remove", "uninstall", "ci"]
+
+// git subcommands that rewrite working-tree files; the changed set depends on
+// the branch/patch contents, so they are flagged without attribution.
+const MUTATING_GIT_SUBCOMMANDS = ["apply", "checkout", "switch", "restore"]
+
+// Interpreters that execute a script file. The script path is the INPUT of
+// the command; whatever the script writes is unknown, so execution is flagged
+// without attribution.
+const INTERPRETER_NAMES = new Set([
+  "python",
+  "python3",
+  "node",
+  "deno",
+  "bun",
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "perl",
+  "ruby",
+  "php",
+])
+// A token that looks like a script path (extension-based), so interpreter
+// arguments that are clearly inline code (quotes, parentheses, ...) never
+// match.
+const SCRIPT_PATH_PATTERN = /^[\w@.\/~-]+\.(?:js|mjs|cjs|jsx|ts|tsx|py|sh|bash|zsh|pl|rb|php)$/i
+
+// Commands invoked by path ("./script", "/opt/tool") run a local program that
+// can write anywhere; flagged without attribution.
+function isPathFormCommand(name: string): boolean {
+  return name.startsWith("./") || name.startsWith("../") || name.startsWith("~/") || name.startsWith("/")
+}
+
 function shellAttribution(
   command: string,
   workdir: string | undefined,
@@ -583,14 +658,16 @@ function shellAttribution(
     const name = group[index]?.value
     if (!name) continue
     const args = group.slice(index + 1)
-    if (name === "npm") {
-      const action = args.findIndex(
-        (arg) => !arg.operator && ["install", "uninstall", "ci"].includes(arg.value),
-      )
+    if (["npm", "pnpm", "yarn", "bun"].includes(name)) {
+      const action = args.findIndex((arg) => !arg.operator && PACKAGE_MANAGER_ACTIONS.includes(arg.value))
       if (action >= 0) {
         // With options before the action, the package directory cannot be
         // inferred safely from this command alone.
-        mutate(action === 0 ? ["package.json", "package-lock.json"] : [], action !== 0)
+        if (action === 0) {
+          mutate(["package.json", PACKAGE_MANAGER_LOCKFILES[name]])
+        } else {
+          mutate([], true)
+        }
       }
     } else if (name === "tee") {
       const targets: string[] = []
@@ -627,6 +704,27 @@ function shellAttribution(
       const operands = args.filter((arg) => !arg.operator && !arg.value.startsWith("-")).map((arg) => arg.value)
       const selected = name === "cp" || name === "ln" ? operands.slice(-1) : operands
       mutate(selected, selected.length === 0)
+    } else if (name === "git") {
+      // Working-tree mutations (apply/checkout/switch/restore): the changed
+      // files depend on the patch or branch contents, so warn instead of
+      // silently ignoring them.
+      const subcommand = args.find((arg) => !arg.operator && !arg.value.startsWith("-"))
+      if (subcommand && MUTATING_GIT_SUBCOMMANDS.includes(subcommand.value)) mutate([], true)
+    } else if (name === "pip" || name === "pip3") {
+      // Environment-level installs mutate the Python environment; no project
+      // file can be attributed from the command alone.
+      const action = args.findIndex((arg) => !arg.operator && ["install", "uninstall"].includes(arg.value))
+      if (action >= 0) mutate([], true)
+    }
+
+    // Script execution is checked independently of the name-based rules above
+    // (bun is both a package manager and a runtime): an interpreter running a
+    // script file, or any command invoked by path, can write anywhere.
+    if (INTERPRETER_NAMES.has(name)) {
+      const script = args.find((arg) => !arg.operator && !arg.value.startsWith("-"))
+      if (script && SCRIPT_PATH_PATTERN.test(script.value)) mutate([], true)
+    } else if (isPathFormCommand(name)) {
+      mutate([], true)
     }
   }
 
@@ -762,10 +860,12 @@ async function listChildSessions(sessionApi: DigestSessionApi, parentID: string)
   while (true) {
     let page: any
     try {
+      // EVERY page carries the same filters (parentID): dropping them on
+      // continuation pages would admit unrelated sessions into the digest.
       page =
         cursor === undefined
           ? await sessionApi.list({ parentID, limit: 50 })
-          : await sessionApi.list({ cursor, limit: 50 })
+          : await sessionApi.list({ parentID, cursor, limit: 50 })
     } catch {
       break // preserve changes collected from earlier pages
     }
@@ -874,6 +974,7 @@ async function collectDiffFiles(
 export async function buildWorkDigest(
   sessionApi: DigestSessionApi,
   callerSessionID: string,
+  reviewerAgent: string = "reviewer",
 ): Promise<WorkDigest> {
   const requests: string[] = []
   const tasks: string[] = []
@@ -895,7 +996,7 @@ export async function buildWorkDigest(
     for (const child of children) {
       if (!child?.id || visited.has(child.id)) continue
       visited.add(child.id)
-      if (isReviewChild(child)) {
+      if (isReviewChild(child, reviewerAgent)) {
         // Do not review a prior reviewer's own history, but still visit any
         // non-review descendants below it.
         await collectChildren(child.id, depth + 1)
@@ -1052,11 +1153,12 @@ export function isBusyInfo(info: Record<string, any> | undefined): boolean {
   return t?.busy !== undefined && (t.idle === undefined || t.busy > t.idle)
 }
 
-// Review children are not "work": the reviewer agent and "Review:" titled
-// sessions are excluded from busy-waiting and from the work digest.
-export function isReviewChild(child: Record<string, any> | undefined): boolean {
-  if (child?.agent === "reviewer") return true
-  return typeof child?.title === "string" && child.title.startsWith("Review:")
+// Review children are identified by the reviewer agent ONLY — a "Review:"
+// title alone must not classify a session (a normal work agent may
+// legitimately use that title, and its work must stay in the digest). The
+// agent name is configurable so hosts that rename the agent stay consistent.
+export function isReviewChild(child: Record<string, any> | undefined, reviewerAgent: string = "reviewer"): boolean {
+  return child?.agent === reviewerAgent
 }
 
 // Apply one session event to the busy-session registry. Mirrors the event-loop

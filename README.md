@@ -20,7 +20,14 @@ On servers that serve multiple models **concurrently** (vLLM, Ollama, LM Studio)
 - resolves model names against the live server list + the OpenCode catalog (fuzzy match; wire ids like `Alpha-7B-Instruct` map to catalog ids like `alpha-7b`)
 - builds a work digest from the session history (changed files, subagent work, location map) so the reviewer knows exactly what was done — an empty digest means the review is NOT started (no blind directory scan)
 - forces reasoning effort `high` on the reviewer session only (via the context hook), leaving the main session untouched
-- ships the `/review` slash command (`commands/review.md`)
+- ships the `/review` slash command (`commands/review.md`) and the reviewer agent definition (`agents/reviewer.md`)
+
+## Concurrency and limitations
+
+- **Reviews are serialized.** Concurrent `review` calls are queued by a plugin-level lock: the second waits for the first to reach a terminal state before it starts. Two reviews never load the reviewer model at the same time, and each queued review gets a full `timeoutMs` budget of its own.
+- **Interference aborts the review.** The pre-review busy gate is a point-in-time check: another session can start work right after it passed. While a review is active, every status poll re-scans the busy-session registry; if a NON-reviewer session became busy mid-review and the gate is enabled (`waitForIdleMs > 0`), the review fails closed — the reviewer session is interrupted and the tool tells you to retry when idle. On servers that serve multiple models concurrently (`waitForIdleMs <= 0`) no interference abort happens.
+- **Residual limitation.** The plugin API cannot gate or delay OTHER sessions' requests: hooks can observe or transform prompts, but blocking an unrelated session indefinitely would hang it without explanation, and the prompt hook does not carry the target model, so the plugin cannot even tell whether the request would hit the review server. Ordinary work started in another session after the gate passed therefore cannot be prevented — it can only be detected, and the review then aborts fail-closed. The pre-review gate minimizes the window; the detection is also conservative (any busy non-reviewer session triggers the abort, even if its request might target a different server).
+- **The whole review is bounded by one deadline.** `timeoutMs` applies to the ENTIRE review through a single abort controller: model fetch, digest, busy gate, session create, prompt, wait loop, and findings read. Session APIs that accept no signal are enforced via abort races and post-stage checks; the cleanup interrupt is bounded separately so it can never hang the review.
 
 ## Install
 
@@ -39,7 +46,16 @@ On servers that serve multiple models **concurrently** (vLLM, Ollama, LM Studio)
    cp commands/review.md ~/.config/opencode/commands/
    ```
 
-3. Register the plugin in `~/.config/opencode/opencode.json`:
+3. Copy the reviewer agent (the `review` tool creates reviewer child sessions with this agent):
+
+   ```sh
+   mkdir -p ~/.config/opencode/agents
+   cp agents/reviewer.md ~/.config/opencode/agents/
+   ```
+
+   The plugin checks at startup that the agent is registered and fails with a clear error pointing here when it is missing. Use the `reviewerAgent` plugin option to run reviews under a different agent id.
+
+4. Register the plugin in `~/.config/opencode/opencode.json`:
 
    ```json
    {
@@ -57,7 +73,7 @@ On servers that serve multiple models **concurrently** (vLLM, Ollama, LM Studio)
 
    `providerID` is optional — see the configuration table below.
 
-4. If your server requires authentication, set `OPENCODE_REVIEWER_API_KEY` in the environment. When it is unset the plugin sends no `Authorization` header — no key is needed for open servers.
+5. If your server requires authentication, set `OPENCODE_REVIEWER_API_KEY` in the environment. When it is unset the plugin sends no `Authorization` header — no key is needed for open servers.
 
 You also need an OpenAI-compatible provider configured in `opencode.json`, pointing at `<baseURL>/v1`, with the models you want to review with registered under it:
 
@@ -89,10 +105,11 @@ Plugin options (inside the `plugins` entry in `opencode.json`):
 | -------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------- |
 | `baseURL`            | `http://127.0.0.1:8080` / `$OPENCODE_REVIEWER_BASE_URL` | inference server base URL                                            |
 | `providerID`         | (unset)                                              | OpenCode provider id; when unset, resolved from the catalog by wire-id match      |
-| `timeoutMs`          | `1800000` (30 min)                                   | Backstop timeout for a review                                                    |
+| `timeoutMs`          | `1800000` (30 min)                                   | Overall deadline for the ENTIRE review (model fetch → digest → gate → create → prompt → wait → findings) |
 | `waitForIdleMs`      | `120000` (2 min)                                     | Max wait for other sessions to go idle; `<= 0` skips the busy wait entirely       |
 | `pollIntervalMs`     | `2000`                                               | Busy-registry polling interval                                                   |
 | `reviewPollIntervalMs` | `500`                                              | Reviewer status polling interval                                                 |
+| `reviewerAgent`      | `reviewer`                                           | Agent used for reviewer child sessions; must be registered in `~/.config/opencode/agents/` (copy `agents/reviewer.md`) |
 
 ## Usage
 
@@ -127,12 +144,14 @@ The pure logic (model matching, effort resolution, digest helpers, busy-guard pr
 
 ```
 opencode-reviewer/
-├── LICENSE         # MITNC-1.1 license text (MIT + No Capture)
-├── index.ts          # plugin entry: ctx/session wiring, review tool
-├── logic.ts          # pure, testable logic (no @opencode/plugin imports)
+├── LICENSE               # MITNC-1.1 license text (MIT + No Capture)
+├── index.ts              # plugin entry: ctx/session wiring, review tool
+├── logic.ts              # pure, testable logic (no @opencode/plugin imports)
+├── agents/
+│   └── reviewer.md       # reviewer agent definition (copy to ~/.config/opencode/agents/)
 ├── commands/
-│   └── review.md     # /review slash command
-└── tests/            # node --test suites
+│   └── review.md         # /review slash command
+└── tests/                # node --test suites (unit + integration.test.ts wiring harness)
 ```
 
 ## License

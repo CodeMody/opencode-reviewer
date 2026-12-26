@@ -278,6 +278,10 @@ test("buildWorkDigest: subagent tasks collected, review children skipped", async
     {
       caller: [{ type: "user", text: "delegate some work" }],
       c1: [{ type: "user", text: "investigate the flaky test" }],
+      c3: [
+        { type: "user", text: "review-titled but real work" },
+        { type: "assistant", snapshot: { files: ["review-titled.ts"] } },
+      ],
       c4: [
         { type: "user", text: "add tests for the digest" },
         { type: "assistant", snapshot: { files: ["digest.test.ts"] } },
@@ -286,14 +290,40 @@ test("buildWorkDigest: subagent tasks collected, review children skipped", async
     [
       { id: "c1", agent: "general", title: "Fix bug" },
       { id: "c2", agent: "reviewer", title: "anything" }, // skipped: reviewer agent
-      { id: "c3", title: "Review: Alpha-7B" }, // skipped: review child
+      // A "Review:" title alone does NOT classify a session: a normal work
+      // agent with that title is regular work and stays in the digest.
+      { id: "c3", agent: "general", title: "Review: Alpha-7B" },
       { id: "c4", agent: "general", title: "Add tests" },
       { agent: "general" }, // no id -> skipped
     ],
   )
   const digest = await buildWorkDigest(api, "caller")
-  assert.deepEqual(digest.tasks, ["investigate the flaky test", "add tests for the digest"])
+  assert.deepEqual(digest.tasks, ["investigate the flaky test", "review-titled but real work", "add tests for the digest"])
   assert.ok(digest.files.includes("digest.test.ts"))
+  assert.ok(digest.files.includes("review-titled.ts"))
+  const sessionIDs = digest.sessions?.map((session) => session.sessionID)
+  assert.ok(sessionIDs?.includes("c3"), "review-titled work session counts")
+  assert.ok(!sessionIDs?.includes("c2"), "reviewer-agent session is skipped")
+})
+
+test("buildWorkDigest: reviewerAgent parameter selects which agent is a review child", async () => {
+  const api = mockSessionApi(
+    {
+      caller: [{ type: "user", text: "parent work" }],
+      custom: [{ type: "assistant", snapshot: { files: ["custom-work.ts"] } }],
+      plain: [{ type: "assistant", snapshot: { files: ["plain-work.ts"] } }],
+    },
+    [
+      { id: "custom", agent: "custom-reviewer", title: "Review-ish" },
+      { id: "plain", agent: "reviewer", title: "Review: x" },
+    ],
+  )
+  const digest = await buildWorkDigest(api, "caller", "custom-reviewer")
+  // "custom-reviewer" is the review child here; the default "reviewer" agent
+  // is ordinary work in this configuration.
+  assert.deepEqual(digest.sessions?.map((session) => session.sessionID).sort(), ["caller", "plain"])
+  assert.ok(digest.files.includes("plain-work.ts"))
+  assert.ok(!digest.files.includes("custom-work.ts"))
 })
 
 test("buildWorkDigest: attributes complete files and metadata to each session", async () => {
@@ -478,6 +508,54 @@ test("buildWorkDigest: collects nested and paginated child file changes", async 
   assert.deepEqual(new Set(digest.files), new Set(["/project/child.ts", "src/grandchild.ts", "second.ts"]))
   const task = buildReviewTask("caller", digest)
   assert.ok(!task.includes("parent history is not review scope"))
+})
+
+test("buildWorkDigest: pagination retains the parentID filter on every page", async () => {
+  const listCalls: Array<{ parentID?: string; cursor?: string; limit: number }> = []
+  const sessions: Record<string, any[]> = {
+    caller: [{ type: "user", text: "parent work" }],
+    child: [{ type: "assistant", snapshot: { files: ["child.ts"] } }],
+    second: [{ type: "assistant", snapshot: { files: ["second.ts"] } }],
+  }
+  const api: any = {
+    context: async ({ sessionID }: { sessionID: string }) => {
+      if (!(sessionID in sessions)) throw new Error(`no context for ${sessionID}`)
+      return sessions[sessionID]
+    },
+    list: async (arg: { parentID?: string; cursor?: string; limit: number }) => {
+      listCalls.push(arg)
+      // A realistic server scopes results by parentID: a continuation page
+      // that dropped the filter cannot be scoped and returns unrelated
+      // sessions.
+      if (arg.parentID === undefined) {
+        return { data: [{ id: "unrelated", agent: "general" }], cursor: { next: null } }
+      }
+      if (arg.parentID === "caller") {
+        if (arg.cursor === undefined) {
+          return { data: [{ id: "child", agent: "general" }], cursor: { next: "page-2" } }
+        }
+        return { data: [{ id: "second", agent: "general" }], cursor: { next: null } }
+      }
+      return { data: [], cursor: { next: null } }
+    },
+  }
+  const digest = await buildWorkDigest(api, "caller")
+  assert.ok(listCalls.length >= 2, "the mock must exercise at least one continuation page")
+  assert.ok(
+    listCalls.every((call) => call.parentID !== undefined),
+    "every page request must carry the same filters as the first page",
+  )
+  const continuationPages = listCalls.filter((call) => call.cursor !== undefined)
+  assert.ok(continuationPages.length >= 1)
+  assert.ok(
+    continuationPages.every((call) => call.parentID === "caller"),
+    "continuation pages must retain the first page's parentID filter",
+  )
+  const sessionIDs = digest.sessions?.map((session) => session.sessionID)
+  assert.ok(!sessionIDs?.includes("unrelated"), "unrelated sessions must never enter the digest")
+  assert.deepEqual(new Set(sessionIDs), new Set(["caller", "child", "second"]))
+  assert.ok(digest.files.includes("child.ts"))
+  assert.ok(digest.files.includes("second.ts"))
 })
 
 test("buildWorkDigest: visits non-review descendants below a review child", async () => {
@@ -669,6 +747,174 @@ test("collectChangedFiles: unresolved non-temporary shell mutations warn instead
   const warnings = collectChangedFiles(messages, into, { projectRoot: "/project" })
   assert.equal(warnings, 3)
   assert.deepEqual([...into], ["src/generated.ts"])
+})
+
+test("collectChangedFiles: common mutating command forms warn instead of being silently ignored", () => {
+  const into = new Set<string>()
+  const commands = [
+    "git apply changes.patch",
+    "git checkout -b feature",
+    "git switch main",
+    "git restore src/a.ts",
+    "pip install requests",
+    "yarn --silent add lodash", // options before the action: no safe attribution
+    "python build.py",
+    "python3 tools/deploy.py",
+    "node server.js",
+    "./script.sh",
+    "bash scripts/run.sh",
+  ]
+  const messages = commands.map((command) => ({
+    type: "assistant",
+    content: [
+      {
+        type: "tool",
+        name: "shell",
+        state: { status: "completed", input: { command, workdir: "/project" }, metadata: { exit: 0 } },
+      },
+    ],
+  }))
+  const warnings = collectChangedFiles(messages, into, { projectRoot: "/project" })
+  // Each form is a potential mutation whose changed files cannot be attributed
+  // from the command alone — it must surface as a warning, not disappear.
+  assert.equal(warnings, commands.length)
+  assert.deepEqual([...into], [])
+})
+
+test("collectChangedFiles: package-manager installs attribute manifest and lockfile", () => {
+  const cases: Array<[string, string[]]> = [
+    ["npm install", ["package.json", "package-lock.json"]],
+    ["pnpm install", ["package.json", "pnpm-lock.yaml"]],
+    ["yarn install", ["package.json", "yarn.lock"]],
+    ["bun install", ["package.json", "bun.lock"]],
+  ]
+  for (const [command, expected] of cases) {
+    const into = new Set<string>()
+    const warnings = collectChangedFiles(
+      [
+        {
+          type: "assistant",
+          content: [
+            {
+              type: "tool",
+              name: "shell",
+              state: { status: "completed", input: { command, workdir: "/project" }, metadata: { exit: 0 } },
+            },
+          ],
+        },
+      ],
+      into,
+      { projectRoot: "/project" },
+    )
+    assert.equal(warnings, 0, command)
+    assert.deepEqual([...into].sort(), [...expected].sort(), command)
+  }
+})
+
+test("collectChangedFiles: read-only command forms still produce no warnings", () => {
+  const into = new Set<string>()
+  const commands = [
+    "git status",
+    "git log --oneline -5",
+    "git diff",
+    "python --version",
+    "node --version",
+    "bash -c \"echo hi\"", // inline code, not a script path
+    "node -e \"console.log(1)\"",
+    "npm test",
+    "pip list",
+    "ls -la",
+  ]
+  const messages = commands.map((command) => ({
+    type: "assistant",
+    content: [
+      {
+        type: "tool",
+        name: "shell",
+        state: { status: "completed", input: { command, workdir: "/project" }, metadata: { exit: 0 } },
+      },
+    ],
+  }))
+  const warnings = collectChangedFiles(messages, into, { projectRoot: "/project" })
+  assert.equal(warnings, 0)
+  assert.deepEqual([...into], [])
+})
+
+test("collectChangedFiles: multiline scripts analyze every command", () => {
+  const into = new Set<string>()
+  const command = [
+    "echo start",
+    "git status --short",
+    "sed -i 's/x/y/' src/patched.ts",
+    "rm -f src/deleted.ts",
+    "echo done > src/out.txt",
+  ].join("\n")
+  const warnings = collectChangedFiles(
+    [
+      {
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            name: "shell",
+            state: { status: "completed", input: { command, workdir: "/project" }, metadata: { exit: 0 } },
+          },
+        ],
+      },
+    ],
+    into,
+    { projectRoot: "/project" },
+  )
+  assert.equal(warnings, 0)
+  assert.deepEqual([...into].sort(), ["src/deleted.ts", "src/out.txt", "src/patched.ts"])
+})
+
+test("collectChangedFiles: multiline script warns about an unattributable later command", () => {
+  const into = new Set<string>()
+  const command = "git status\ngit apply patch.diff\necho ok"
+  const warnings = collectChangedFiles(
+    [
+      {
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            name: "shell",
+            state: { status: "completed", input: { command, workdir: "/project" }, metadata: { exit: 0 } },
+          },
+        ],
+      },
+    ],
+    into,
+    { projectRoot: "/project" },
+  )
+  assert.equal(warnings, 1)
+  assert.deepEqual([...into], [])
+})
+
+test("collectChangedFiles: heredoc bodies stay masked in multiline scripts", () => {
+  const into = new Set<string>()
+  // The here-document body must never be parsed as commands; the line after
+  // the delimiter is analyzed normally.
+  const command = "cat <<EOF\nrm -rf /should/not/parse\nEOF\nsed -i 's/a/b/' src/real.ts"
+  const warnings = collectChangedFiles(
+    [
+      {
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            name: "shell",
+            state: { status: "completed", input: { command, workdir: "/project" }, metadata: { exit: 0 } },
+          },
+        ],
+      },
+    ],
+    into,
+    { projectRoot: "/project" },
+  )
+  assert.equal(warnings, 0)
+  assert.deepEqual([...into], ["src/real.ts"])
 })
 
 test("buildWorkDigest: full export restores live edit and shell records omitted by compacted context", async () => {

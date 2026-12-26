@@ -9,8 +9,10 @@ import { SERVER_MODELS } from "./fixtures.ts"
 
 const ORIGINAL_KEY = process.env.OPENCODE_REVIEWER_API_KEY
 
-type Mode = "data" | "models" | "empty" | "error"
+type Mode = "data" | "models" | "empty" | "error" | "malformed"
 let mode: Mode = "data"
+// Body served while mode === "malformed"; tests set it per case.
+let malformedBody: unknown = { data: "not-an-array" }
 const requests: Array<{ url?: string; authorization?: string }> = []
 
 const server = http.createServer((req, res) => {
@@ -23,6 +25,11 @@ const server = http.createServer((req, res) => {
   if (mode === "error") {
     res.writeHead(500, { "content-type": "text/plain" })
     res.end("boom")
+    return
+  }
+  if (mode === "malformed") {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(typeof malformedBody === "string" ? malformedBody : JSON.stringify(malformedBody))
     return
   }
   const body = mode === "data" ? { data: SERVER_MODELS } : mode === "models" ? { models: SERVER_MODELS } : {}
@@ -67,6 +74,49 @@ test("success path: neither data nor models -> []", async () => {
 test("non-OK status throws with the HTTP code", async () => {
   mode = "error"
   await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned HTTP 500/)
+})
+
+test("malformed payload: non-array data/models -> descriptive error", async () => {
+  mode = "malformed"
+  malformedBody = { data: "nope" }
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+  malformedBody = { models: { 0: { id: "x" } } }
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+})
+
+test("malformed payload: array of non-objects -> descriptive error", async () => {
+  mode = "malformed"
+  malformedBody = { data: [1, 2, 3] }
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+  malformedBody = { data: [null, "Beta-13B-Chat"] }
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+  malformedBody = { models: ["Alpha-7B-Instruct"] }
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+})
+
+test("malformed payload: model entry without a string id -> descriptive error", async () => {
+  mode = "malformed"
+  malformedBody = { data: [{ id: 42 }] }
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+  malformedBody = { data: [{ name: "no id field" }] }
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+})
+
+test("malformed payload: non-object payload -> descriptive error", async () => {
+  mode = "malformed"
+  malformedBody = [1, 2] // bare array: not an object with data/models
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+  malformedBody = null
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+  malformedBody = '"Beta-13B-Chat"' // JSON string payload, not an object
+  await assert.rejects(fetchModels(baseURL), /server \/v1\/models returned a malformed payload/)
+})
+
+test("valid payload with extra fields still succeeds", async () => {
+  mode = "malformed"
+  malformedBody = { object: "list", data: [{ id: "Beta-13B-Chat", owned_by: "local" }] }
+  const models = await fetchModels(baseURL)
+  assert.deepEqual(models, [{ id: "Beta-13B-Chat", owned_by: "local" }])
 })
 
 test("Authorization header present when OPENCODE_REVIEWER_API_KEY is set", async () => {

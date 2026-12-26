@@ -1,0 +1,31 @@
+{
+  "name": "opencode-reviewer",
+  "version": "1.0.0",
+  "description": "OpenCode plugin: blocking code review of session work with a chosen model on any OpenAI-compatible inference server.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CodeMody/opencode-reviewer.git"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "plugin",
+    "code-review",
+    "openai-compatible",
+    "llm"
+  ],
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@opencode/client": "2.6.7",
+    "@opencode/plugin": "2.6.7"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  }
+}

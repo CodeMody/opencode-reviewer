@@ -84,8 +84,8 @@ interface PluginOptions {
   /**
    * Agent used for reviewer child sessions; defaults to "reviewer". The agent
    * must be registered (~/.config/opencode/agents/reviewer.md — copy it from
-   * this repository; see the README "Install" steps). Setup verifies its
-   * availability when the host exposes the agent list.
+   * this repository; see the README "Install" steps). A missing agent surfaces
+   * as a clear session-create error pointing at the README.
    */
   reviewerAgent?: string
 }
@@ -194,33 +194,12 @@ export default Plugin.define({
     // chain (the reject handler runs the next review too).
     let reviewQueue: Promise<unknown> = Promise.resolve()
 
-    // Early reviewer-agent availability check: reviewer child sessions are
-    // created with `reviewerAgent`, which must be a registered agent
-    // (~/.config/opencode/agents/reviewer.md — copy it from this repository).
-    // When the host exposes the agent list, fail setup with a clear error if
-    // the configured agent is missing; when it cannot be verified, the
-    // session-create failure message points at the README instead.
-    if (typeof ctx.agent?.list === "function") {
-      let registered: Set<string> | undefined
-      try {
-        const res = await ctx.agent.list()
-        const agents = Array.isArray(res) ? res : ((res as any)?.data ?? [])
-        if (Array.isArray(agents)) {
-          registered = new Set(
-            agents.map((a: any) => a?.id).filter((id: any): id is string => typeof id === "string" && !!id),
-          )
-        }
-      } catch {
-        // cannot verify; rely on the session-create failure message
-      }
-      if (registered && registered.size > 0 && !registered.has(reviewerAgent)) {
-        throw new Error(
-          `Reviewer agent "${reviewerAgent}" is not registered. Copy agents/reviewer.md from the ` +
-            `opencode-reviewer repository into ~/.config/opencode/agents/ (see the README "Install" ` +
-            `steps) and restart OpenCode.`,
-        )
-      }
-    }
+    // Deliberately NO startup agent check: OpenCode registers custom agents
+    // lazily per location, so ctx.agent.list() at plugin-setup time can miss a
+    // perfectly valid reviewer agent — and throwing here kills the whole
+    // plugin (observed in the wild: the agent exists and session.create with
+    // it works, but the setup-time list is incomplete). The session-create
+    // failure message below is the accurate, review-time safety net instead.
 
     // Live registry of sessions with a request in flight. Blocking the caller
     // is not enough: OTHER sessions can issue requests while the reviewer model

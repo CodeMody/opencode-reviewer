@@ -14,7 +14,8 @@
 //   - reconcile-reuse when the first create fails (+ retry when nothing matches)
 //   - effort server-first validation (stale catalog metadata cannot widen it)
 //   - catalog entry resolution by id AND provider
-//   - reviewerAgent option + early agent-availability check
+//   - reviewerAgent option + missing-agent error paths (setup stays alive,
+//     session-create failure points at the README)
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
@@ -589,12 +590,35 @@ test("the reviewerAgent option overrides the agent on session create", async (t)
   assert.deepEqual(h.state.creates[0].model, { providerID: "local", id: "alpha-7b" })
 })
 
-test("setup fails with a README pointer when the reviewer agent is not registered", async () => {
-  await assert.rejects(makeHarness({ agentIDs: ["build", "general"] }), (err: Error) => {
-    assert.match(err.message, /not registered/)
-    assert.match(err.message, /agents\/reviewer\.md/)
-    return true
+test("setup proceeds when the agent list does not include the reviewer agent", async (t) => {
+  // Custom agents register lazily per location, so the list at setup time can
+  // be incomplete. Setup must NOT treat that as fatal — a throw here kills
+  // the whole plugin. The review-time create failure is the safety net.
+  const h = await makeHarness({
+    agentIDs: ["build", "general"],
+    getInfo: (id) => (id === "rev-1" ? { id, outcome: "succeeded" } : undefined),
   })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /FINDINGS-OK/)
+})
+
+test("session-create failure points at the reviewer agent README setup", async (t) => {
+  const h = await makeHarness({
+    createImpl: async () => {
+      throw new Error("agent not found")
+    },
+    listImpl: () => ({ data: [] }),
+  })
+  t.after(async () => {
+    await h.cleanup()
+  })
+  const res = await h.tool.execute({ model: "alpha" }, makeToolContext(h.callerSessionID))
+  assert.match(res.content, /Could not create review session/)
+  assert.match(res.content, /must be registered/)
+  assert.match(res.content, /agents\/reviewer\.md/)
 })
 
 test("setup proceeds when the host does not expose the agent list", async (t) => {

@@ -53,7 +53,7 @@ On servers that serve multiple models **concurrently** (vLLM, Ollama, LM Studio)
    cp agents/reviewer.md ~/.config/opencode/agents/
    ```
 
-   The plugin checks at startup that the agent is registered and fails with a clear error pointing here when it is missing. Use the `reviewerAgent` plugin option to run reviews under a different agent id.
+   If the configured agent is missing when a review runs, the tool fails with a clear error pointing here. Use the `reviewerAgent` plugin option to run reviews under a different agent id.
 
 4. Register the plugin in `~/.config/opencode/opencode.json`:
 

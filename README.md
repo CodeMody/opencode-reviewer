@@ -73,7 +73,7 @@ On servers that serve multiple models **concurrently** (vLLM, Ollama, LM Studio)
 
    `providerID` is optional — see the configuration table below.
 
-5. If your server requires authentication, set `OPENCODE_REVIEWER_API_KEY` in the environment. When it is unset the plugin sends no `Authorization` header — no key is needed for open servers.
+5. If your server requires authentication, configure the key: the `apiKey` plugin option (e.g. `"apiKey": "{env:YOUR_KEY_VAR}"` in the options above) or `OPENCODE_REVIEWER_API_KEY` in the environment. When neither is set the plugin sends no `Authorization` header — no key is needed for open servers.
 
 You also need an OpenAI-compatible provider configured in `opencode.json`, pointing at `<baseURL>/v1`, with the models you want to review with registered under it:
 
@@ -110,6 +110,7 @@ Plugin options (inside the `plugins` entry in `opencode.json`):
 | `pollIntervalMs`     | `2000`                                               | Busy-registry polling interval                                                   |
 | `reviewPollIntervalMs` | `500`                                              | Reviewer status polling interval                                                 |
 | `reviewerAgent`      | `reviewer`                                           | Agent used for reviewer child sessions; must be registered in `~/.config/opencode/agents/` (copy `agents/reviewer.md`) |
+| `apiKey`             | (unset)                                              | Bearer token for the server's `/v1/models` query; falls back to `$OPENCODE_REVIEWER_API_KEY` |
 
 ## Usage
 

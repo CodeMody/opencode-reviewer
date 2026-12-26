@@ -82,6 +82,12 @@ interface PluginOptions {
   /** Reviewer status polling interval; defaults to 500ms. */
   reviewPollIntervalMs?: number
   /**
+   * Bearer token for the server's /v1/models query when it requires auth.
+   * Falls back to $OPENCODE_REVIEWER_API_KEY; unset + no env var = no
+   * Authorization header (open servers).
+   */
+  apiKey?: string
+  /**
    * Agent used for reviewer child sessions; defaults to "reviewer". The agent
    * must be registered (~/.config/opencode/agents/reviewer.md — copy it from
    * this repository; see the README "Install" steps). A missing agent surfaces
@@ -309,13 +315,14 @@ export default Plugin.define({
         //    HTTP request itself.
         let serverModels: ServerModel[]
         try {
-          serverModels = await fetchModels(baseURL, signal)
+          serverModels = await fetchModels(baseURL, signal, options.apiKey)
         } catch (err) {
           if (signal.aborted) throw new Error("aborted") // deadline/caller abort, not a server failure
           return {
             content: `Could not query the server at ${baseURL}: ${(err as Error).message}. ` +
               `Is the server running and reachable? (An Authorization header is sent only when ` +
-              `OPENCODE_REVIEWER_API_KEY is set; no key is needed for open servers.)`,
+              `an API key is configured — the apiKey option or $OPENCODE_REVIEWER_API_KEY; no key ` +
+              `is needed for open servers.)`,
           }
         }
         if (serverModels.length === 0) {

@@ -137,6 +137,24 @@ test("no Authorization header when OPENCODE_REVIEWER_API_KEY is unset", async ()
   assert.equal(requests.at(-1)?.authorization, undefined)
 })
 
+test("explicit apiKey param sends the header even when the env var is unset", async () => {
+  mode = "data"
+  delete process.env.OPENCODE_REVIEWER_API_KEY
+  await fetchModels(baseURL, undefined, "param-key-456")
+  assert.equal(requests.at(-1)?.authorization, "Bearer param-key-456")
+})
+
+test("explicit apiKey param takes precedence over the env var", async () => {
+  mode = "data"
+  process.env.OPENCODE_REVIEWER_API_KEY = "env-key-789"
+  try {
+    await fetchModels(baseURL, undefined, "param-key-456")
+    assert.equal(requests.at(-1)?.authorization, "Bearer param-key-456")
+  } finally {
+    delete process.env.OPENCODE_REVIEWER_API_KEY
+  }
+})
+
 test("abort signal is honored", async () => {
   mode = "data"
   const ac = new AbortController()

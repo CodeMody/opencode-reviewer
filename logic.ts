@@ -158,9 +158,9 @@ export function catalogEffortList(entry: CatalogModel | undefined): string[] {
   return efforts
 }
 
-export async function fetchModels(baseURL: string, signal?: AbortSignal): Promise<ServerModel[]> {
+export async function fetchModels(baseURL: string, signal?: AbortSignal, apiKey?: string): Promise<ServerModel[]> {
   const headers: Record<string, string> = {}
-  const key = process.env.OPENCODE_REVIEWER_API_KEY
+  const key = apiKey ?? process.env.OPENCODE_REVIEWER_API_KEY
   if (key) headers.Authorization = `Bearer ${key}`
   const res = await fetch(`${baseURL}/v1/models`, { headers, signal })
   if (!res.ok) throw new Error(`server /v1/models returned HTTP ${res.status}`)
